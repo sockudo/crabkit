@@ -446,7 +446,10 @@ async fn shard_main(
         .detach();
     }
 
-    // accept loops (SO_REUSEPORT: the kernel spreads connections over shards)
+    // accept loops, one SO_REUSEPORT listener per shard. Linux spreads
+    // incoming connections over the shards; macOS concentrates them on one
+    // shard's listener. Either way signaling stays correct: a connection for
+    // a room owned by another shard is handed over (ShardMsg::Signal etc.).
     let mut accepts = Vec::new();
     for l in listeners {
         let listener = compio::net::TcpListener::from_std(l)?;

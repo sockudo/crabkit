@@ -40,15 +40,29 @@ pub(crate) fn jitter(d: Duration) -> Duration {
 /// TCP keepalive so a peer that vanished (failover, network partition) is
 /// detected in ~25s even on an idle connection.
 pub(crate) fn set_keepalive(stream: &TcpStream) {
-    use std::os::fd::AsRawFd;
-    let fd = stream.as_raw_fd();
-    let set = |level, opt, v: libc::c_int| unsafe {
-        libc::setsockopt(fd, level, opt, (&v as *const libc::c_int).cast(), size_of::<libc::c_int>() as libc::socklen_t)
-    };
-    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 10);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 5);
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3);
+    use socket2::{SockRef, TcpKeepalive};
+    // idle time: TCP_KEEPIDLE on Linux, TCP_KEEPALIVE on macOS (socket2 picks)
+    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(10));
+    // probe interval and count, on the targets where socket2 offers them
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "visionos",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "cygwin",
+        target_os = "nuttx",
+    ))]
+    let keepalive = keepalive.with_interval(Duration::from_secs(5)).with_retries(3);
+    // also sets SO_KEEPALIVE; best effort, like the setsockopt calls it replaces
+    let _ = SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
 /// One or more encoded commands written back-to-back (no other command can

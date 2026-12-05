@@ -1,0 +1,31 @@
+# Tests that e2e/run.sh skips because an environment gate is unset.
+# compat-run.sh requires the '--- SKIP' set of 'e2e/run.sh crabkit -v' to equal
+# this list exactly (one test name per line; '#' starts a comment).
+# Derived from every t.Skip gate in e2e/*_test.go and e2e/io/*_test.go.
+
+# CLUSTER_URLS (e2e/run-cluster.sh)
+TestClusterTwoNodes
+# MIXED_A / MIXED_B (e2e/run-mixed.sh, e2e/run-cluster.sh); skips before its subtests
+TestMixedCluster
+# SPLIT_URLS (e2e/run-splitbrain.sh)
+TestSplitBrainHeals
+# TURN_E2E (e2e/run-turn.sh)
+TestTURNRelayOnly
+TestTURNBadCredentials
+# TURN_TLS_ADDR (e2e/run-turn.sh)
+TestTURNOverTLS
+# SERVER_PID (e2e/run-shutdown.sh)
+TestGracefulShutdown
+TestShutdownSingleSignalHolds
+# IO_E2E=egress (e2e/run-egress.sh)
+TestEgress
+TestAutoTrackEgress
+TestAutoParticipantEgress
+TestRoomCompositeFromConfig
+# IO_E2E=ingress (e2e/run-ingress.sh)
+TestIngressRTMP
+TestIngressWHIP
+TestIngressURL
+# IO_E2E=sip (e2e/run-sip.sh)
+TestSIPLoopback
+TestSIPRejected

@@ -31,7 +31,8 @@ Download it from the [GitHub release](https://github.com/sockudo/crabkit/release
   limits, request deadlines, bounded webhook queues, and Prometheus metrics to
   alert on.
 - **Builds.** Static (musl) and glibc 2.28+ Linux executables for x86_64 and
-  aarch64, with checksums and separate debug info; an
+  aarch64, and a macOS executable for Apple Silicon (development and testing),
+  with checksums and separate debug info; an
   [install script](/docs/installation/#install-script); multi-arch
   [Docker images](/docs/installation/#docker-images) (`sockudo/crabkit`,
   `ghcr.io/sockudo/crabkit`); Kubernetes and systemd files.
@@ -45,6 +46,8 @@ Download it from the [GitHub release](https://github.com/sockudo/crabkit/release
 
 ### Known limitations
 
-- Linux only (io_uring, kernel 5.19+ recommended).
+- Linux is the production platform (io_uring, kernel 5.19+ recommended). macOS
+  on Apple Silicon is for development and testing only; there is no Intel Mac or
+  Windows build.
 - Media ports are per core; open a range as wide as your core count.
 - Config keys under `crabkit:` may still change before 1.0.

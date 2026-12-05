@@ -1,0 +1,14 @@
+# Rust tests that are #[cfg(target_os = "linux")]-only by design, so cargo
+# test on macOS does not list them. build-inventory.sh subtracts these from the
+# static inventory of test attributes in crates/.
+#
+# Format: <path>::<test fn name><TAB><reason>, path relative to the repo root,
+# e.g.  crates/rt/src/lib.rs::some_test<TAB>uses io_uring
+# '#' starts a comment. Every entry needs a reason, and its file must still
+# define the function.
+#
+# Derived by reading crates/: no test function currently sits in a
+# Linux-gated module or uses io_uring or sendmmsg directly (the only
+# target_os = "linux" items are in crates/server/src/main.rs, crates/rt/src/lib.rs
+# and crates/rtc/src/udp.rs, outside their test modules), so there are no
+# entries.

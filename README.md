@@ -19,7 +19,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Status: early-stage" src="https://img.shields.io/badge/status-early--stage-orange.svg">
-  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux%20(io__uring)-lightgrey.svg">
+  <img alt="Platform: Linux, macOS (Apple Silicon, development)" src="https://img.shields.io/badge/platform-linux%20(io__uring)%20%7C%20macOS%20(dev)-lightgrey.svg">
   <a href="https://github.com/sockudo"><img alt="Part of the Sockudo family" src="https://img.shields.io/badge/family-sockudo-8A2BE2.svg"></a>
 </p>
 
@@ -101,12 +101,30 @@ peak RSS.
 **Requirements:** Linux with io_uring (5.19+ recommended) on x86_64 or
 aarch64. x86_64 builds target x86-64-v3 (AVX2; set in `.cargo/config.toml`).
 
+macOS on Apple Silicon is supported for development and testing. Linux is
+recommended for production and benchmarks: it has io_uring and `SO_REUSEPORT`
+spreading of media across cores, which the macOS build lacks. Intel Macs are not
+supported.
+
 Install the latest release (detects the architecture, verifies the checksum):
 
 ```sh
 curl -fsSL https://crabkit.sockudo.io/install.sh | sh
 crabkit --dev
 ```
+
+On macOS the same script installs the Apple Silicon build. To install from a
+fork, set `CRABKIT_REPO=owner/repo`.
+
+To try the browser demo locally, with a dev server and the token endpoint
+(needs PHP):
+
+```sh
+cargo run -p crabkit-server -- --dev
+CRABKIT_URL=ws://localhost:7880 php -S localhost:8080 -t demo
+```
+
+Then open http://localhost:8080 in two tabs.
 
 Or run the multi-arch image (`linux/amd64`, `linux/arm64`), from Docker Hub
 (`sockudo/crabkit`) or GHCR (`ghcr.io/sockudo/crabkit`):

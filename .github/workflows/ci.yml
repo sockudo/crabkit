@@ -36,6 +36,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
 
+  macos:
+    # Apple Silicon: lint, unit tests, and the e2e suites against a dev build.
+    # Linux stays the production platform; this keeps the macOS path working.
+    runs-on: macos-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: e2e/go.mod
+          cache-dependency-path: e2e/go.sum
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+      - run: cargo build --locked -p crabkit-server
+      - run: e2e/run.sh crabkit
+      - name: TURN e2e
+        # the macOS system openssl is LibreSSL; the script needs Homebrew's
+        run: |
+          PATH="$(brew --prefix openssl@3)/bin:$PATH" e2e/run-turn.sh crabkit
+      - run: e2e/run-shutdown.sh crabkit
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-e2e-logs
+          path: e2e/*.log
+
   fuzz:
     # the fuzz tests also run (briefly) in `check`; here they run long
     needs: check

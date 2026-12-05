@@ -10,12 +10,16 @@
 #   CRABKIT_VERSION      release tag to install (default: the latest release), e.g. v0.1.0
 #   CRABKIT_INSTALL_DIR  where to put the binary (default: /usr/local/bin, or
 #                        ~/.local/bin when that isn't writable and sudo isn't available)
-#   CRABKIT_LIBC         musl (default: fully static) or gnu (glibc 2.28+)
+#   CRABKIT_LIBC         on Linux, musl (default: fully static) or gnu (glibc 2.28+)
+#   CRABKIT_REPO         GitHub repository to download from (default: sockudo/crabkit)
+#
+# Platforms: Linux (x86_64, aarch64) and macOS on Apple Silicon (arm64, for
+# development and testing). Intel Macs are not supported.
 #
 # Or pass flags: sh install.sh --version v0.1.0 --dir ~/bin --libc gnu
 set -eu
 
-REPO="sockudo/crabkit"
+REPO="${CRABKIT_REPO:-sockudo/crabkit}"
 VERSION="${CRABKIT_VERSION:-}"
 INSTALL_DIR="${CRABKIT_INSTALL_DIR:-}"
 LIBC="${CRABKIT_LIBC:-musl}"
@@ -33,7 +37,7 @@ while [ $# -gt 0 ]; do
 	--dir) INSTALL_DIR="${2:?--dir needs a path}"; shift 2 ;;
 	--libc) LIBC="${2:?--libc needs musl or gnu}"; shift 2 ;;
 	-h | --help)
-		sed -n '2,17p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+		sed -n '2,21p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
 		exit 0
 		;;
 	*) die "unknown option: $1 (try --help)" ;;
@@ -55,38 +59,50 @@ need tar
 need uname
 
 # platform
-[ "$(uname -s)" = Linux ] || die "crabkit runs on Linux only (it is built on io_uring); this is $(uname -s)"
+OS="$(uname -s)"
+MACHINE="$(uname -m)"
+case "$OS" in
+Linux)
+	case "$MACHINE" in
+	x86_64 | amd64) ARCH=x86_64 ;;
+	aarch64 | arm64) ARCH=aarch64 ;;
+	*) die "unsupported architecture $MACHINE: releases cover x86_64 and aarch64" ;;
+	esac
 
-case "$(uname -m)" in
-x86_64 | amd64) ARCH=x86_64 ;;
-aarch64 | arm64) ARCH=aarch64 ;;
-*) die "unsupported architecture $(uname -m): releases cover x86_64 and aarch64" ;;
+	case "$LIBC" in
+	musl | gnu) ;;
+	*) die "CRABKIT_LIBC must be musl or gnu, not $LIBC" ;;
+	esac
+
+	# x86_64 builds target x86-64-v3 (AVX2, BMI2, FMA, MOVBE)
+	if [ "$ARCH" = x86_64 ] && [ -r /proc/cpuinfo ]; then
+		flags="$(grep -m1 '^flags' /proc/cpuinfo || true)"
+		for f in avx2 bmi2 fma movbe; do
+			case " $flags " in
+			*" $f "*) ;;
+			*) die "this CPU lacks $f: x86_64 builds need x86-64-v3 (Intel Haswell / AMD Excavator or newer). Build from source with a lower target-cpu instead." ;;
+			esac
+		done
+	fi
+
+	# io_uring: 5.19+ recommended
+	kernel="$(uname -r)"
+	kmaj="${kernel%%.*}"
+	kmin="${kernel#*.}"
+	kmin="${kmin%%[!0-9]*}"
+	if [ "$kmaj" -lt 5 ] 2>/dev/null || { [ "$kmaj" -eq 5 ] && [ "$kmin" -lt 19 ]; } 2>/dev/null; then
+		warn "kernel $kernel is older than 5.19; crabkit needs io_uring and 5.19+ is recommended"
+	fi
+	TARGET="$ARCH-unknown-linux-$LIBC"
+	;;
+Darwin)
+	case "$MACHINE" in
+	arm64 | aarch64) TARGET=aarch64-apple-darwin ;;
+	*) die "Intel Macs are not supported: macOS releases cover Apple Silicon (arm64) only; this is $MACHINE" ;;
+	esac
+	;;
+*) die "unsupported OS $OS: crabkit runs on Linux (production) and macOS on Apple Silicon (development)" ;;
 esac
-
-case "$LIBC" in
-musl | gnu) ;;
-*) die "CRABKIT_LIBC must be musl or gnu, not $LIBC" ;;
-esac
-
-# x86_64 builds target x86-64-v3 (AVX2, BMI2, FMA, MOVBE)
-if [ "$ARCH" = x86_64 ] && [ -r /proc/cpuinfo ]; then
-	flags="$(grep -m1 '^flags' /proc/cpuinfo || true)"
-	for f in avx2 bmi2 fma movbe; do
-		case " $flags " in
-		*" $f "*) ;;
-		*) die "this CPU lacks $f: x86_64 builds need x86-64-v3 (Intel Haswell / AMD Excavator or newer). Build from source with a lower target-cpu instead." ;;
-		esac
-	done
-fi
-
-# io_uring: 5.19+ recommended
-kernel="$(uname -r)"
-kmaj="${kernel%%.*}"
-kmin="${kernel#*.}"
-kmin="${kmin%%[!0-9]*}"
-if [ "$kmaj" -lt 5 ] 2>/dev/null || { [ "$kmaj" -eq 5 ] && [ "$kmin" -lt 19 ]; } 2>/dev/null; then
-	warn "kernel $kernel is older than 5.19; crabkit needs io_uring and 5.19+ is recommended"
-fi
 
 # version
 if [ -z "$VERSION" ]; then
@@ -102,7 +118,6 @@ v*) ;;
 *) VERSION="v$VERSION" ;;
 esac
 
-TARGET="$ARCH-unknown-linux-$LIBC"
 NAME="crabkit-$VERSION-$TARGET"
 BASE="https://github.com/$REPO/releases/download/$VERSION"
 

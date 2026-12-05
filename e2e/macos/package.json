@@ -1,0 +1,13 @@
+{
+  "name": "crabkit-e2e-macos",
+  "private": true,
+  "type": "module",
+  "description": "macOS acceptance harness for crabkit: two-party browser demo (demo-two-party.mjs)",
+  "scripts": {
+    "demo": "node demo-two-party.mjs",
+    "demo:negative": "node demo-two-party.mjs --negative different-room"
+  },
+  "dependencies": {
+    "playwright": "1.65.2"
+  }
+}

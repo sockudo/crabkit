@@ -316,6 +316,7 @@ impl<M: Send + 'static> Runtime<M> {
             return Err(io::Error::other("too many shards"));
         }
         let cpus = cpu_list();
+        tracing::info!("shards: {n}");
 
         let (mesh, inboxes) = mailboxes::<M>(n, cfg.media_mailbox);
         let main = Arc::new(main);

@@ -261,6 +261,7 @@ fn init_logging_with(json: bool, level: &str) {
 }
 
 /// Block SIGINT/SIGTERM/SIGQUIT for this thread (and threads spawned later).
+#[cfg(target_os = "linux")]
 fn shutdown_signals() -> libc::sigset_t {
     // SAFETY: sigset_t is plain data initialised by sigemptyset; the calls only
     // touch the set and this thread's signal mask.
@@ -277,6 +278,7 @@ fn shutdown_signals() -> libc::sigset_t {
 
 /// LiveKit's shutdown: the first signal drains (no new rooms, wait for the
 /// participants to leave), a second one closes everything immediately.
+#[cfg(target_os = "linux")]
 fn run_until_shutdown(server: &crabkit_service::Server, signals: &libc::sigset_t) {
     let mut draining = false;
     let mut waited = 0u32;
@@ -286,6 +288,98 @@ fn run_until_shutdown(server: &crabkit_service::Server, signals: &libc::sigset_t
         // SAFETY: valid set and timespec; siginfo is optional.
         let sig = unsafe { libc::sigtimedwait(signals, std::ptr::null_mut(), &timeout) };
         if sig > 0 {
+            if draining {
+                tracing::info!(signal = sig, "exit requested again, closing all rooms");
+                break;
+            }
+            draining = true;
+            server.drain();
+            tracing::info!(signal = sig, "exit requested, draining (signal again to force)");
+        }
+        if draining {
+            let n = server.participants();
+            if n == 0 {
+                break;
+            }
+            if waited.is_multiple_of(5) {
+                tracing::info!(participants = n, "waiting for participants to exit");
+            }
+            waited += 1;
+            // stay inside the orchestrator's grace period, so the cleanup
+            // below runs instead of a SIGKILL
+            if !max_drain.is_zero() && u64::from(waited) >= max_drain.as_secs().max(1) {
+                tracing::info!(participants = n, "drain time exceeded, closing all rooms");
+                break;
+            }
+        }
+    }
+    server.shutdown();
+    tracing::info!("shut down");
+}
+
+/// Block SIGINT/SIGTERM/SIGQUIT for this thread (and threads spawned later),
+/// then take them on one dedicated thread: sigtimedwait does not exist on
+/// macOS, so a `sigwait` loop forwards each signal over a channel.
+#[cfg(not(target_os = "linux"))]
+fn shutdown_signals() -> std::sync::mpsc::Receiver<libc::c_int> {
+    // SAFETY: sigset_t is plain data initialised by sigemptyset; the calls only
+    // touch the set and this thread's signal mask.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    // spawned after the mask is set, so it inherits it (sigwait requires the
+    // signals blocked) like every shard thread spawned later
+    let spawned = std::thread::Builder::new().name("crabkit-signals".into()).spawn(move || {
+        loop {
+            let mut sig: libc::c_int = 0;
+            // SAFETY: `set` is an initialised sigset_t owned by this closure
+            // and `sig` a valid out pointer for the call.
+            let r = unsafe { libc::sigwait(&set, &mut sig) };
+            if r != 0 {
+                tracing::error!(errno = r, "sigwait failed, shutdown signals are no longer handled");
+                break;
+            }
+            if tx.send(sig).is_err() {
+                break; // main loop gone
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::error!("failed to spawn the signal thread: {e}");
+    }
+    rx
+}
+
+/// LiveKit's shutdown: the first signal drains (no new rooms, wait for the
+/// participants to leave), a second one closes everything immediately.
+/// Same loop as the Linux one; a 1 s receive timeout stands in for
+/// sigtimedwait's EAGAIN.
+#[cfg(not(target_os = "linux"))]
+fn run_until_shutdown(server: &crabkit_service::Server, signals: &std::sync::mpsc::Receiver<libc::c_int>) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+    let mut draining = false;
+    let mut waited = 0u32;
+    let max_drain = server.max_drain_time();
+    loop {
+        let sig = match signals.recv_timeout(Duration::from_secs(1)) {
+            Ok(sig) => Some(sig),
+            Err(RecvTimeoutError::Timeout) => None,
+            // the signal thread is gone: keep the 1 s drain cadence instead of
+            // spinning on an always-ready disconnected channel
+            Err(RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(Duration::from_secs(1));
+                None
+            }
+        };
+        if let Some(sig) = sig {
             if draining {
                 tracing::info!(signal = sig, "exit requested again, closing all rooms");
                 break;

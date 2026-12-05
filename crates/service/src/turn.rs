@@ -1,9 +1,12 @@
 //! Embedded TURN: per-shard I/O around the sans-IO [`crabkit_turn::Server`].
 //!
 //! Every shard binds the TURN UDP port (and TLS/TCP port) with
-//! `SO_REUSEPORT`, so the kernel keeps each client 5-tuple on one shard and
-//! the shards share nothing: credentials and nonces are stateless, relay
-//! ports come from a per-shard slice of the relay range.
+//! `SO_REUSEPORT`, and the shards share nothing: credentials and nonces are
+//! stateless, relay ports come from a per-shard slice of the relay range. On
+//! Linux the kernel spreads clients over the shards and keeps each client
+//! 5-tuple on one shard. macOS concentrates the traffic on one shard's
+//! socket, so TURN allocations are served by that shard and their relays use
+//! only its slice of the relay port range.
 
 use std::cell::{Cell, RefCell};
 use std::io;

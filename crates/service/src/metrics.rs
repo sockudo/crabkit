@@ -114,6 +114,7 @@ struct ProcessStats {
 }
 
 /// Standard `process_*` metrics from procfs.
+#[cfg(target_os = "linux")]
 fn process_stats() -> ProcessStats {
     let mut p = ProcessStats::default();
     // SAFETY: sysconf has no preconditions
@@ -132,6 +133,61 @@ fn process_stats() -> ProcessStats {
         p.cpu_seconds = (t(11) + t(12)) as f64 / ticks.max(1) as f64;
     }
     p.open_fds = std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count() as u64);
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes into the stack struct
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        p.max_fds = lim.rlim_cur;
+    }
+    p
+}
+
+/// No process stats source on other targets: zeros.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_stats() -> ProcessStats {
+    ProcessStats::default()
+}
+
+/// Standard `process_*` metrics from libproc and getrusage (macOS has no
+/// procfs).
+#[cfg(target_os = "macos")]
+fn process_stats() -> ProcessStats {
+    let mut p = ProcessStats::default();
+    // SAFETY: getpid has no preconditions
+    let pid = unsafe { libc::getpid() };
+    // SAFETY: proc_taskinfo is plain data, valid when zeroed
+    let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: `task` has room for `size` bytes; proc_pidinfo writes at most
+    // that many and returns the byte count written.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut task).cast(), size) };
+    if n == size {
+        p.rss = task.pti_resident_size;
+    }
+    // CPU time from getrusage: proc_taskinfo's pti_total_user/system are Mach
+    // absolute time units, which are not nanoseconds on Apple Silicon
+    // SAFETY: rusage is plain data, valid when zeroed
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: getrusage fills the stack struct for this process
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+        let secs = |t: libc::timeval| t.tv_sec as f64 + f64::from(t.tv_usec) / 1e6;
+        p.cpu_seconds = secs(usage.ru_utime) + secs(usage.ru_stime);
+    }
+    // open fds: a null buffer returns the size of the whole fd table (open or
+    // not), so read the list into a buffer of that size and count the entries
+    // SAFETY: a null buffer with size 0 only asks for the required size.
+    let need = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if need > 0 {
+        let entry = size_of::<libc::proc_fdinfo>();
+        let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(need as usize / entry + 1);
+        let cap = (fds.capacity() * entry) as libc::c_int;
+        // SAFETY: the buffer has room for `cap` bytes; the kernel writes at
+        // most that many and returns the byte count. The Vec's length stays 0,
+        // so no entry is ever read.
+        let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), cap) };
+        if got > 0 {
+            p.open_fds = got as u64 / entry as u64;
+        }
+    }
     let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: getrlimit writes into the stack struct
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {

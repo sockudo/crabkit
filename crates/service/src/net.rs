@@ -110,7 +110,10 @@ fn port_state(addr: SocketAddr, udp: bool) -> io::Result<bool> {
     }
 }
 
-/// One SO_REUSEPORT listener per bind address, per shard.
+/// One SO_REUSEPORT listener per bind address, per shard. On Linux the kernel
+/// spreads connections over the shards' listeners; macOS concentrates them on
+/// one shard, and cross-shard handoff (`ShardMsg::Signal` etc.) keeps
+/// signaling correct, at the cost of that shard doing all the accepting.
 pub fn bind_listeners(cfg: &Config, shards: usize) -> io::Result<Vec<Vec<std::net::TcpListener>>> {
     let addrs: Vec<IpAddr> = if cfg.bind_addresses.is_empty() {
         vec![IpAddr::V6(Ipv6Addr::UNSPECIFIED)]

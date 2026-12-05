@@ -82,8 +82,10 @@ livekit-server nodes.
 
 ## Trade-offs
 
-- **Linux only.** io_uring is the I/O layer, so there is no macOS or Windows
-  build. Use a Linux VM or container for local development on those systems.
+- **Linux first.** io_uring is the I/O layer, so Linux is the production
+  platform. macOS on Apple Silicon works for development and testing but has no
+  io_uring or `SO_REUSEPORT` spreading, so don't use it for benchmarks. There is
+  no Intel Mac or Windows build; use a Linux VM or container there.
 - **Per-core ports.** You open a port range as wide as your core count instead of
   one port.
 - **Young.** livekit-server has years of production use; crabkit is at 0.1. The

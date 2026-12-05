@@ -3,8 +3,10 @@ title: Installation
 description: Release binaries, container image, systemd and building from source.
 ---
 
-crabkit runs on Linux only, because it is built on io_uring. Kernel 5.19 or newer
-is recommended.
+Linux is the production platform: crabkit is built on io_uring, and kernel 5.19 or
+newer is recommended. macOS on Apple Silicon is supported for development and
+testing; Intel Macs are not. Use Linux for production and benchmarks (io_uring,
+`SO_REUSEPORT` spreading of media across cores).
 
 ## Install script
 
@@ -12,17 +14,19 @@ is recommended.
 curl -fsSL https://crabkit.sockudo.io/install.sh | sh
 ```
 
-The script detects your architecture, downloads the latest release from GitHub,
+The script detects your platform and architecture, downloads the latest release from GitHub,
 checks it against the release's `SHA256SUMS`, and installs `crabkit` to
 `/usr/local/bin` (using `sudo` if needed, or `~/.local/bin` without it). It
-refuses to install on a CPU without x86-64-v3 support and warns on kernels older
-than 5.19.
+on Linux refuses to install on a CPU without x86-64-v3 support and warns on
+kernels older than 5.19. On an Apple Silicon Mac it installs the
+`aarch64-apple-darwin` build; on an Intel Mac it stops with an error.
 
 | Variable | Flag | Default | Meaning |
 |---|---|---|---|
 | `CRABKIT_VERSION` | `--version` | latest release | Tag to install, such as `v0.1.0` |
 | `CRABKIT_INSTALL_DIR` | `--dir` | `/usr/local/bin` | Where to put the binary |
-| `CRABKIT_LIBC` | `--libc` | `musl` | `musl` (fully static) or `gnu` (glibc 2.28+) |
+| `CRABKIT_LIBC` | `--libc` | `musl` | On Linux, `musl` (fully static) or `gnu` (glibc 2.28+) |
+| `CRABKIT_REPO` | none | `sockudo/crabkit` | GitHub repository to download releases from, such as a fork |
 
 ```sh
 # a specific version into ~/bin
@@ -66,7 +70,7 @@ each core's UDP port directly. See [Networking and TURN](/docs/networking/).
 
 ## Release binaries
 
-Each [release](https://github.com/sockudo/crabkit/releases) has four builds:
+Each [release](https://github.com/sockudo/crabkit/releases) has five builds:
 
 | Target | Links against | Runs on |
 |---|---|---|
@@ -74,13 +78,15 @@ Each [release](https://github.com/sockudo/crabkit/releases) has four builds:
 | `x86_64-unknown-linux-gnu` | glibc 2.28+ | Debian 10, RHEL 8, Ubuntu 18.10 and later |
 | `aarch64-unknown-linux-musl` | nothing (fully static) | any aarch64 distribution |
 | `aarch64-unknown-linux-gnu` | glibc 2.28+ | Debian 10, RHEL 8, Ubuntu 18.10 and later |
+| `aarch64-apple-darwin` | system libraries | macOS on Apple Silicon (development and testing) |
 
 x86_64 builds target **x86-64-v3** (AVX2): Intel Haswell (2013) and AMD Excavator
 or newer.
 
 Each archive contains the `crabkit` binary, `LICENSE`, `README.md` and the
-`deploy/` folder. Debug info ships separately as `*.debug.xz`, and `SHA256SUMS`
-covers every file.
+`deploy/` folder. For the Linux builds, debug info ships separately as
+`*.debug.xz`. `SHA256SUMS` covers the archives and debug files. On macOS, check
+with `shasum -a 256 -c` in place of `sha256sum --check`.
 
 ```sh
 tag=v0.1.0

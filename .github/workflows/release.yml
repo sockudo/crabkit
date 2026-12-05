@@ -1,13 +1,16 @@
 name: release
 
-# Linux executables for x86_64 and aarch64, glibc and static musl.
+# Linux executables for x86_64 and aarch64, glibc and static musl, plus a macOS
+# executable for Apple Silicon (aarch64-apple-darwin).
 # A `v*` tag builds them, publishes a GitHub release (with install.sh and
 # SHA256SUMS) and then the Docker images (docker.yml); a manual run only
 # builds them (artifacts on the run).
 #
-# crabkit runs on io_uring (Linux 5.19+ recommended), so Linux is the only
-# platform. gnu builds link glibc 2.28+ (Debian 10, RHEL 8, Ubuntu 18.10 and
-# later); musl builds are fully static and run on any distribution.
+# Linux is the production platform (io_uring, 5.19+ recommended). gnu builds
+# link glibc 2.28+ (Debian 10, RHEL 8, Ubuntu 18.10 and later); musl builds are
+# fully static and run on any distribution. The macOS build is for development
+# and testing, built natively on a macOS runner (no zig); Intel Macs are not
+# supported.
 
 on:
   push:
@@ -32,6 +35,7 @@ jobs:
           - { target: x86_64-unknown-linux-musl, zig_target: x86_64-unknown-linux-musl, runner: ubuntu-24.04 }
           - { target: aarch64-unknown-linux-gnu, zig_target: aarch64-unknown-linux-gnu.2.28, runner: ubuntu-24.04-arm }
           - { target: aarch64-unknown-linux-musl, zig_target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-latest, native: true }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,16 +45,24 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Install zig and cargo-zigbuild
+        if: ${{ !matrix.native }}
         # zig is the C toolchain (aws-lc, mimalloc) for musl and the glibc floor
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
           "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.17.1
           echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
       - uses: taiki-e/install-action@v2
+        if: ${{ !matrix.native }}
         with:
           tool: cargo-zigbuild@0.24.1
       - name: Build
+        if: ${{ !matrix.native }}
         run: cargo zigbuild --release --locked -p crabkit-server --target ${{ matrix.zig_target }}
+      - name: Build (native)
+        # macOS builds with the host toolchain; the x86-64-v3 flags in
+        # .cargo/config.toml only apply to the x86_64 Linux targets
+        if: ${{ matrix.native }}
+        run: cargo build --release --locked -p crabkit-server --target ${{ matrix.target }}
       - name: Smoke test
         # native runner for each architecture: the binary must start, serve
         # its health endpoints and shut down on a signal
@@ -66,6 +78,7 @@ jobs:
           wait $pid || true
           cat smoke.log
       - name: Package
+        if: ${{ !matrix.native }}
         run: |
           name="crabkit-${GITHUB_REF_NAME}-${{ matrix.target }}"
           [ "$GITHUB_REF_TYPE" = tag ] || name="crabkit-${GITHUB_SHA::8}-${{ matrix.target }}"
@@ -79,6 +92,22 @@ jobs:
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           xz -T0 -9 "dist/$name.debug"
           (cd dist && sha256sum "$name.tar.gz" "$name.debug.xz" > "$name.sha256")
+          ls -la dist
+      - name: Package (native)
+        # macOS: no objcopy or sha256sum; strip in place and use shasum. The
+        # checksum line format is the same, so install.sh and SHA256SUMS work.
+        if: ${{ matrix.native }}
+        run: |
+          name="crabkit-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          [ "$GITHUB_REF_TYPE" = tag ] || name="crabkit-${GITHUB_SHA::8}-${{ matrix.target }}"
+          bin=target/${{ matrix.target }}/release/crabkit
+          mkdir -p "dist/$name"
+          cp "$bin" "dist/$name/crabkit"
+          strip -x "dist/$name/crabkit"
+          cp LICENSE README.md "dist/$name/"
+          cp -r deploy "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.sha256")
           ls -la dist
       - uses: actions/upload-artifact@v4
         with:

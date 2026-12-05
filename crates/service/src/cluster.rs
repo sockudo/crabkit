@@ -404,9 +404,11 @@ impl ShardState {
 #[derive(Default)]
 struct SysStats {
     /// (busy, total) jiffies at the previous sample
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     last_cpu: Option<(u64, u64)>,
 }
 
+#[cfg(target_os = "linux")]
 impl SysStats {
     fn cpu_load(&mut self) -> f32 {
         let Ok(stat) = std::fs::read_to_string("/proc/stat") else { return 0.0 };
@@ -457,6 +459,110 @@ impl SysStats {
                 .map_or(0, |v| v * 1024)
         };
         let (total, avail) = (kb("MemTotal:"), kb("MemAvailable:"));
+        (total.saturating_sub(avail), total)
+    }
+}
+
+/// No host stats source on other targets: zeros, and the CPU count the
+/// standard library reports.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl SysStats {
+    fn cpu_load(&mut self) -> f32 {
+        0.0
+    }
+
+    fn num_cpus() -> u32 {
+        std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+    }
+
+    fn load_avg() -> [f32; 3] {
+        [0.0; 3]
+    }
+
+    /// (used, total) bytes
+    fn memory() -> (u64, u64) {
+        (0, 0)
+    }
+}
+
+/// macOS has no procfs: the same figures from Mach host statistics, sysctl
+/// and getloadavg.
+#[cfg(target_os = "macos")]
+impl SysStats {
+    /// The host port, looked up once: every `mach_host_self` call adds a
+    /// reference to the send right. Declared here because libc deprecates its
+    /// binding in favour of the mach2 crate.
+    fn host() -> libc::host_t {
+        unsafe extern "C" {
+            fn mach_host_self() -> libc::mach_port_t;
+        }
+        static HOST: std::sync::OnceLock<libc::host_t> = std::sync::OnceLock::new();
+        // SAFETY: mach_host_self has no preconditions and returns a port name
+        *HOST.get_or_init(|| unsafe { mach_host_self() })
+    }
+
+    fn cpu_load(&mut self) -> f32 {
+        // SAFETY: host_cpu_load_info is plain data, valid when zeroed
+        let mut info: libc::host_cpu_load_info = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+        // SAFETY: `info` has room for `count` integers, the size the
+        // HOST_CPU_LOAD_INFO flavor writes; `count` is a valid in/out pointer.
+        let r = unsafe { libc::host_statistics(Self::host(), libc::HOST_CPU_LOAD_INFO, (&raw mut info).cast(), &mut count) };
+        if r != libc::KERN_SUCCESS {
+            return 0.0;
+        }
+        let ticks = |state: libc::c_int| u64::from(info.cpu_ticks[state as usize]);
+        let idle = ticks(libc::CPU_STATE_IDLE);
+        let total = ticks(libc::CPU_STATE_USER) + ticks(libc::CPU_STATE_SYSTEM) + ticks(libc::CPU_STATE_NICE) + idle;
+        let busy = total - idle;
+        let load = match self.last_cpu {
+            Some((b, t)) if total > t => (busy.saturating_sub(b)) as f32 / (total - t) as f32,
+            _ => 0.0,
+        };
+        self.last_cpu = Some((busy, total));
+        load.clamp(0.0, 1.0)
+    }
+
+    /// CPUs of the machine (shards are not pinned on macOS).
+    fn num_cpus() -> u32 {
+        std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
+    }
+
+    fn load_avg() -> [f32; 3] {
+        let mut l = [0f64; 3];
+        // SAFETY: `l` has room for the 3 samples requested
+        let n = unsafe { libc::getloadavg(l.as_mut_ptr(), 3) };
+        if n < 3 {
+            return [0.0; 3];
+        }
+        [l[0] as f32, l[1] as f32, l[2] as f32]
+    }
+
+    /// (used, total) bytes; available = free + inactive pages, like
+    /// MemAvailable on Linux counts reclaimable page cache
+    fn memory() -> (u64, u64) {
+        let mut total: u64 = 0;
+        let mut len = size_of::<u64>();
+        // SAFETY: NUL-terminated name; `total` has room for `len` bytes, the
+        // 64-bit integer hw.memsize is; no new value is written.
+        let r = unsafe { libc::sysctlbyname(c"hw.memsize".as_ptr(), (&raw mut total).cast(), &mut len, std::ptr::null_mut(), 0) };
+        if r != 0 {
+            return (0, 0);
+        }
+        // SAFETY: vm_statistics64 is plain data, valid when zeroed
+        let mut vm: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `vm` has room for `count` integers (HOST_VM_INFO64_COUNT is
+        // its size in integer_t units); `count` is a valid in/out pointer.
+        let r = unsafe { libc::host_statistics64(Self::host(), libc::HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) };
+        // SAFETY: sysconf has no preconditions
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if r != libc::KERN_SUCCESS || page <= 0 {
+            return (0, total);
+        }
+        // copies out of the packed struct (no references taken)
+        let (free, inactive) = (vm.free_count, vm.inactive_count);
+        let avail = (u64::from(free) + u64::from(inactive)) * page as u64;
         (total.saturating_sub(avail), total)
     }
 }

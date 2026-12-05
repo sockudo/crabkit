@@ -18,4 +18,4 @@ $claims = [
 $h = b64url(json_encode(['alg' => 'HS256', 'typ' => 'JWT']));
 $p = b64url(json_encode($claims));
 $sig = b64url(hash_hmac('sha256', "$h.$p", 'secret', true));
-echo json_encode(['token' => "$h.$p.$sig", 'identity' => $identity, 'url' => 'wss://crabkit.test']);
+echo json_encode(['token' => "$h.$p.$sig", 'identity' => $identity, 'url' => getenv('CRABKIT_URL') ?: 'wss://crabkit.test']);

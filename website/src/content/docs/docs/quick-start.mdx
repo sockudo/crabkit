@@ -15,7 +15,8 @@ then connects a client to it.
    <Tabs>
      <TabItem label="Install script">
      ```sh
-     # detects the architecture, verifies the checksum, installs to /usr/local/bin
+     # detects the platform, verifies the checksum, installs to /usr/local/bin
+     # (macOS on Apple Silicon is supported for development and testing)
      curl -fsSL https://crabkit.sockudo.io/install.sh | sh
      ```
      </TabItem>
@@ -62,7 +63,15 @@ then connects a client to it.
    ```
 
    The repository's `demo/` folder has a ready-made browser page, a Python bot and
-   a dev-only token endpoint.
+   a dev-only token endpoint. To try the browser page locally (needs PHP), keep
+   the dev server running and, from a clone of the repository:
+
+   ```sh
+   CRABKIT_URL=ws://localhost:7880 php -S localhost:8080 -t demo
+   ```
+
+   Then open http://localhost:8080 in two tabs. If you run from source, start the
+   server with `cargo run -p crabkit-server -- --dev`.
 
 5. **Call the server API.** Server SDKs and the `lk` CLI talk to crabkit the same
    way they talk to livekit-server:

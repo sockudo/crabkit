@@ -807,9 +807,9 @@ dependencies = [
  "crossfire",
  "fastrand",
  "futures-util",
- "libc",
  "redis-protocol",
  "rustc-hash",
+ "socket2",
  "thiserror",
  "tracing",
 ]
