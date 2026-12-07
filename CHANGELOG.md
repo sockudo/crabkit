@@ -17,6 +17,18 @@ All notable changes to crabkit are recorded here. crabkit follows
   `latest`. Built by `.github/workflows/docker.yml` after each release, and
   published for v0.1.0 as well.
 
+### Fixed
+
+- Audio sent in RED (Opus with redundancy, which libwebrtc and the LiveKit
+  SDKs use by default) reached subscribers as undecodable "Opus": the RED
+  payload type was not recognised, so RED payloads went out under the Opus
+  payload type and subscribers decoded silence. A subscriber that negotiated
+  RED now gets the RED packets as sent; one that did not gets their primary
+  Opus frames, as with livekit-server.
+- The publisher answer no longer asks for RED on a track published with
+  `disable_red` (which the LiveKit SDKs set for every end-to-end encrypted
+  track): such tracks are sent as plain Opus, as with livekit-server.
+
 ## [0.1.0] - 2026-12-05
 
 The first public release: a LiveKit-compatible WebRTC SFU, rewritten in Rust.

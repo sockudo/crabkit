@@ -836,3 +836,142 @@ fn evicted_room_tells_participants_to_reconnect() {
     assert!(!evs.iter().any(|ev| matches!(ev, crate::ServiceEvent::Webhook(w) if w.event == "room_finished")));
     assert!(!e.evict_room("r", Instant::now()));
 }
+
+// ------------------------------------------------------------ RED audio
+
+/// An engine whose connections negotiate Opus with RED, as the default config does.
+fn red_engine() -> Engine {
+    let Ok(mut cfg) = Rc::try_unwrap(config(Default::default())) else {
+        unreachable!()
+    };
+    cfg.rtc.enabled_codecs = vec!["audio/opus".into(), "audio/red".into(), "video/vp8".into()];
+    Engine::new(Rc::new(cfg), Vec::new()).expect("engine")
+}
+
+/// A libwebrtc publisher offer for one microphone track (`cid` "mic") with
+/// Opus (111) and RED over Opus (63).
+const RED_OFFER: &str = "v=0\r\n\
+o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n\
+s=-\r\n\
+t=0 0\r\n\
+a=group:BUNDLE 0\r\n\
+a=msid-semantic: WMS stream\r\n\
+m=audio 9 UDP/TLS/RTP/SAVPF 111 63\r\n\
+c=IN IP4 0.0.0.0\r\n\
+a=rtcp:9 IN IP4 0.0.0.0\r\n\
+a=ice-ufrag:abcd\r\n\
+a=ice-pwd:aaaaaaaaaaaaaaaaaaaaaaaa\r\n\
+a=ice-options:trickle\r\n\
+a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+a=setup:actpass\r\n\
+a=mid:0\r\n\
+a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\n\
+a=sendonly\r\n\
+a=msid:stream mic\r\n\
+a=rtcp-mux\r\n\
+a=rtpmap:111 opus/48000/2\r\n\
+a=fmtp:111 minptime=10;useinbandfec=1\r\n\
+a=rtpmap:63 red/48000/2\r\n\
+a=fmtp:63 111/111\r\n\
+a=ssrc:1111 cname:pub\r\n\
+a=ssrc:1111 msid:stream mic\r\n";
+
+/// Publish "mic" (with `disable_red`) and offer [`RED_OFFER`]: the answer's
+/// audio payload types, in order, and the published track.
+fn publish_red_offer(disable_red: bool) -> (Engine, Vec<String>, TrackKey) {
+    let mut e = red_engine();
+    let j = join(&mut e, "red", "pub");
+    let now = Instant::now();
+    let add = pb::AddTrackRequest {
+        cid: "mic".into(),
+        name: "mic".into(),
+        r#type: pb::TrackType::Audio as i32,
+        source: pb::TrackSource::Microphone as i32,
+        disable_red,
+        ..Default::default()
+    };
+    e.on_signal(
+        j.pid,
+        pb::SignalRequest {
+            message: Some(Req::AddTrack(add)),
+        },
+        now,
+    );
+    let offer = pb::SessionDescription {
+        r#type: "offer".into(),
+        sdp: RED_OFFER.into(),
+        id: 1,
+        ..Default::default()
+    };
+    e.on_signal(
+        j.pid,
+        pb::SignalRequest {
+            message: Some(Req::Offer(offer)),
+        },
+        now,
+    );
+    let answer = j
+        .signal
+        .take_all()
+        .into_iter()
+        .find_map(|m| match m.into_message().message {
+            Some(Resp::Answer(a)) => Some(a.sdp),
+            _ => None,
+        })
+        .expect("answer");
+    let pts = answer
+        .lines()
+        .find_map(|l| l.strip_prefix("m=audio "))
+        .expect("audio m-line")
+        .split(' ')
+        .skip(2) // port, proto
+        .map(str::to_owned)
+        .collect();
+    // str0m raises MediaAdded for the m-line once connected (never, without
+    // sockets): raise it as it would
+    let pc = e.parts[&j.pid].publisher;
+    e.on_media_added(
+        pc,
+        Mid::from("0"),
+        MediaKind::Audio,
+        str0m::media::Direction::RecvOnly,
+        now,
+    );
+    let key = *e.parts[&j.pid].published.first().expect("track published");
+    (e, pts, key)
+}
+
+/// RED rides its own payload type: str0m folds it onto Opus (it never shows in
+/// `remote_pts`), so crabkit must still learn that 63 is RED. Otherwise RED
+/// packets are taken for Opus and reach subscribers as undecodable "Opus".
+#[test]
+fn red_payload_type_is_learned_from_the_publisher_offer() {
+    let (e, _, key) = publish_red_offer(false);
+    let t = &e.tracks[&key];
+    assert_eq!(t.codec, Codec::Opus, "the track's codec is the primary");
+    assert!(
+        t.pt_codecs.contains(&(111, Codec::Opus)),
+        "{:?}",
+        t.pt_codecs
+    );
+    assert!(
+        t.pt_codecs.contains(&(63, Codec::Red)),
+        "RED PT unknown: {:?}",
+        t.pt_codecs
+    );
+}
+
+/// The publisher sends what the answer lists first: RED only for a track that
+/// wants it (LiveKit prefers RED for such tracks, and lists Opus first for a
+/// track with `disable_red`, which the LiveKit SDKs set for every E2EE track).
+#[test]
+fn publisher_answer_prefers_red_only_when_the_track_wants_it() {
+    let (_, pts, _) = publish_red_offer(false);
+    assert_eq!(pts, ["63", "111"], "RED enabled: RED first");
+    let (_, pts, _) = publish_red_offer(true);
+    assert_eq!(
+        pts.first().map(String::as_str),
+        Some("111"),
+        "disable_red: Opus first, got {pts:?}"
+    );
+}

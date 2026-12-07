@@ -28,7 +28,7 @@ use str0m::rtp::{ExtensionValues, RtpWrite, VideoOrientation};
 use str0m::Candidate;
 
 use crate::engine::Engine;
-use crate::media::resolve_codec;
+use crate::media::{red_pt_of, resolve_codec};
 use crate::pc::{ChannelKind, Pc, PcId, PcRole};
 use crate::state::{Pid, TrackKey};
 
@@ -86,6 +86,8 @@ pub struct DownMeta {
     /// (codec, layer) encodings currently flowing
     pub available: Vec<(Codec, u8)>,
     pub adaptive_stream: bool,
+    /// end-to-end encrypted: its payloads are opaque (RED can't be split)
+    pub encrypted: bool,
 }
 
 /// Cross-shard (or same-shard) messages between home and host.
@@ -712,6 +714,8 @@ impl Engine {
             ..Default::default()
         };
         let mut want_keyframe = false;
+        // RED's primary block, split once for every subscriber without RED
+        let mut red_primary: Option<Option<Arc<[u8]>>> = None;
         for sub in subs {
             let Some(s) = self.subs.get_mut(sub) else { continue };
             let pc_id = s.pc;
@@ -735,10 +739,40 @@ impl Engine {
                     dt.pt = Some(pt);
                 }
             }
-            if dt.codec != Some(pkt.codec) {
+            // Opus in RED (RFC 2198) feeds an Opus downtrack: as RED where the
+            // subscriber negotiated RED, else as its primary block (LiveKit's
+            // RedPrimaryReceiver). Never the RED payload under the Opus type.
+            let red_in = pkt.codec == Codec::Red && dt.codec == Some(Codec::Opus);
+            if dt.codec != Some(pkt.codec) && !red_in {
                 tracing::trace!(?track, want = ?dt.codec, got = ?pkt.codec, "codec mismatch");
                 continue;
             }
+            let (out_pt, payload) = if !red_in {
+                (dt.pt, pkt.payload.clone())
+            } else if let Some(red) = dt.pt.and_then(|pt| red_pt_of(&pc.rtc, pt)) {
+                (Some(red), pkt.payload.clone())
+            } else {
+                // an encrypted RED payload is opaque: it can't be split
+                let encrypted = dt.meta.encrypted;
+                let split = red_primary.get_or_insert_with(|| {
+                    (!encrypted)
+                        .then(|| crabkit_sfu::red::primary(&pkt.payload))
+                        .flatten()
+                        .filter(|(_, p)| !p.is_empty())
+                        .map(|(_, p)| Arc::from(p))
+                });
+                let Some(p) = split else {
+                    // nothing this subscriber can decode: keep its numbering gap-free
+                    tracing::trace!(
+                        ?track,
+                        seq = pkt.seq,
+                        "RED for a subscriber without RED dropped"
+                    );
+                    dt.munger.drop_packet(pkt.seq);
+                    continue;
+                };
+                (dt.pt, p.clone())
+            };
             let decision = if is_video { dt.selector.on_packet(pkt.layer, pkt.keyframe) } else { Decision::Forward };
             if pkt.keyframe || !dt.media_started {
                 tracing::trace!(?track, layer = pkt.layer, keyframe = pkt.keyframe, ?decision, target = ?dt.selector.target(), "fan-out decision");
@@ -781,7 +815,7 @@ impl Engine {
                     continue;
                 }
             };
-            let Some(pt) = dt.pt else {
+            let Some(pt) = out_pt else {
                 tracing::trace!(?track, "no payload type");
                 continue;
             };
@@ -798,7 +832,7 @@ impl Engine {
                 dt.tx_configured = true;
             }
             tx.write_rtp(
-                RtpWrite::new(pt.into(), out.seq.into(), out.ts, now, pkt.payload.clone())
+                RtpWrite::new(pt.into(), out.seq.into(), out.ts, now, payload)
                     .marker(pkt.marker)
                     .ext_vals(ext.clone())
                     .nackable(is_video),

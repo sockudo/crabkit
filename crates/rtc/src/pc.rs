@@ -369,6 +369,84 @@ pub fn offered_recvonly(sdp: &str) -> Vec<(Mid, str0m::media::MediaKind)> {
     out
 }
 
+/// The audio m-sections of a client offer that send media, as
+/// `(mid, msid track id)` (the track id is the AddTrackRequest's cid).
+pub fn offered_audio_tracks(sdp: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for section in sdp.split("\nm=").skip(1) {
+        if !section.starts_with("audio") {
+            continue;
+        }
+        let mut mid = None;
+        let mut track = None;
+        let mut recvonly = false;
+        for l in section.lines().map(str::trim_end) {
+            if let Some(m) = l.strip_prefix("a=mid:") {
+                mid = Some(m);
+            } else if let Some(msid) = l.strip_prefix("a=msid:") {
+                track = msid.split_whitespace().nth(1).or(track);
+            } else if let Some(msid) = l
+                .strip_prefix("a=ssrc:")
+                .and_then(|r| r.split_once(" msid:"))
+                .map(|(_, m)| m)
+            {
+                track = track.or_else(|| msid.split_whitespace().nth(1));
+            } else if l == "a=recvonly" || l == "a=inactive" {
+                recvonly = true;
+            }
+        }
+        if let (Some(mid), false) = (mid, recvonly) {
+            out.push((mid.to_owned(), track.unwrap_or_default().to_owned()));
+        }
+    }
+    out
+}
+
+/// In the audio m-sections `mids` of an answer, list RED payload types after
+/// the others. libwebrtc sends RED only when it precedes the audio codec in the
+/// answer, and str0m always lists it first: a track that asked for no RED
+/// would get it anyway (LiveKit only prefers RED for tracks that want it).
+pub fn demote_red(sdp: &str, mids: &[String]) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    let mut sections = sdp.split_inclusive("\nm=");
+    out.push_str(sections.next().unwrap_or_default());
+    for section in sections {
+        // `section` starts after "\nm=" (which ended the previous piece)
+        let mid = section
+            .lines()
+            .find_map(|l| l.trim_end().strip_prefix("a=mid:"));
+        let demote =
+            section.starts_with("audio") && mid.is_some_and(|m| mids.iter().any(|w| w == m));
+        let red_pts: Vec<&str> = if demote {
+            section
+                .lines()
+                .filter_map(|l| l.strip_prefix("a=rtpmap:"))
+                .filter_map(|r| r.split_once(' '))
+                .filter(|(_, enc)| enc.get(..4).is_some_and(|e| e.eq_ignore_ascii_case("red/")))
+                .map(|(pt, _)| pt)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let Some((mline, rest)) = section.split_once('\n').filter(|_| !red_pts.is_empty()) else {
+            out.push_str(section);
+            continue;
+        };
+        let (mline, cr) = mline.strip_suffix('\r').map_or((mline, ""), |l| (l, "\r"));
+        let mut fields: Vec<&str> = mline.split(' ').collect();
+        if fields.len() > 3 {
+            let (head, fmts) = fields.split_at_mut(3);
+            fmts.sort_by_key(|f| red_pts.contains(f));
+            fields = head.iter().chain(fmts.iter()).copied().collect();
+        }
+        out.push_str(&fields.join(" "));
+        out.push_str(cr);
+        out.push('\n');
+        out.push_str(rest);
+    }
+    out
+}
+
 /// Rewrite `a=msid` for the given m-sections (by mid) in an SDP string.
 ///
 /// Used in single-PC mode, where downtracks ride on m-lines the client
@@ -430,6 +508,33 @@ mod tests {
         assert!(out.contains("a=ssrc:5 msid:PA_1|TR_1 TR_1"));
         assert!(!out.contains("a=msid:x y"));
         assert!(out.contains("a=msid:a b"), "other sections untouched");
+    }
+
+    #[test]
+    fn audio_tracks_of_an_offer() {
+        let sdp = "v=0\r\nm=audio 9 X 111 63\r\na=mid:0\r\na=sendonly\r\na=msid:s mic\r\n\
+                   m=audio 9 X 111\r\na=mid:1\r\na=recvonly\r\n\
+                   m=video 9 X 96\r\na=mid:2\r\na=msid:s cam\r\n\
+                   m=audio 9 X 111\r\na=mid:3\r\na=ssrc:7 msid:s mic2\r\n";
+        assert_eq!(
+            offered_audio_tracks(sdp),
+            [("0".into(), "mic".into()), ("3".into(), "mic2".into())]
+        );
+    }
+
+    #[test]
+    fn red_demoted_only_in_listed_audio_sections() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 63 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:63 red/48000/2\r\n\
+                   m=audio 9 UDP/TLS/RTP/SAVPF 63 111 0\r\na=mid:1\r\na=rtpmap:111 opus/48000/2\r\na=rtpmap:63 RED/48000/2\r\n\
+                   m=audio 9 UDP/TLS/RTP/SAVPF 63 111\r\na=mid:2\r\na=rtpmap:63 red/48000/2\r\n";
+        let out = demote_red(sdp, &["0".into(), "1".into()]);
+        assert_eq!(
+            out,
+            sdp.replacen("SAVPF 63 111\r\na=mid:0", "SAVPF 111 63\r\na=mid:0", 1)
+                .replacen("SAVPF 63 111 0\r\n", "SAVPF 111 0 63\r\n", 1),
+            "mid 2 is untouched, and nothing but the m= lines changes"
+        );
+        assert_eq!(demote_red(sdp, &[]), sdp);
     }
 
     /// Server-created channels are known before they open: reliable data

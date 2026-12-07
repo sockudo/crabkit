@@ -74,10 +74,56 @@ fn codec_mime(c: Codec) -> &'static str {
     }
 }
 
+/// The codec `pt` carries. str0m folds RED onto its primary codec (Opus's
+/// params hold the RED payload type), so a RED payload type is matched there.
 fn codec_of_pt(rtc: &str0m::Rtc, pt: u8) -> Option<(Codec, &'static str)> {
+    rtc.codec_config().params().iter().find_map(|p| {
+        if *p.pt() == pt {
+            Some(str0m_codec(p.spec().codec))
+        } else if p.red().is_some_and(|red| *red == pt) {
+            Some((Codec::Red, "audio/red"))
+        } else {
+            None
+        }
+    })
+}
+
+/// Every payload type the remote may send on `media`, with its codec. RED never
+/// shows in `remote_pts` (str0m folds it onto its primary), so each negotiated
+/// primary's RED payload type is added after it.
+fn media_pt_codecs(rtc: &str0m::Rtc, media: &str0m::media::Media) -> Vec<(u8, Codec)> {
+    let mut out = Vec::new();
+    for pt in media.remote_pts() {
+        let Some((codec, _)) = codec_of_pt(rtc, **pt) else {
+            continue;
+        };
+        out.push((**pt, codec));
+        if let Some(red) = red_pt_of(rtc, **pt)
+            && !out.iter().any(|(p, _)| *p == red)
+        {
+            out.push((red, Codec::Red));
+        }
+    }
+    out
+}
+
+/// The RED payload type negotiated over primary payload type `pt`, if any.
+pub(crate) fn red_pt_of(rtc: &str0m::Rtc, pt: u8) -> Option<u8> {
     rtc.codec_config()
         .find(|p| *p.pt() == pt)
-        .map(|p| str0m_codec(p.spec().codec))
+        .and_then(|p| p.red())
+        .map(|red| *red)
+}
+
+/// LiveKit `IsRedEnabled`: whether the publisher should send this audio track
+/// in RED. A RED codec declared first enables it; otherwise `disable_red`
+/// decides (the LiveKit SDKs set it for every end-to-end encrypted track, as
+/// encrypted RED can't be split for subscribers without RED).
+pub(crate) fn red_enabled(info: &pb::TrackInfo) -> bool {
+    info.codecs
+        .first()
+        .is_some_and(|c| Codec::from_mime(&c.mime_type) == Codec::Red)
+        || !info.disable_red
 }
 
 impl Engine {
@@ -286,11 +332,7 @@ impl Engine {
                         .remote_pts()
                         .iter()
                         .find_map(|pt| codec_of_pt(&pc.rtc, **pt).filter(|(c, _)| *c != Codec::Rtx));
-                    let pt_codecs: Vec<(u8, Codec)> = media
-                        .remote_pts()
-                        .iter()
-                        .filter_map(|pt| codec_of_pt(&pc.rtc, **pt).map(|(c, _)| (**pt, c)))
-                        .collect();
+                    let pt_codecs = media_pt_codecs(&pc.rtc, media);
                     backup = Some((i, bi, *mid, codec, pt_codecs));
                     break;
                 }
@@ -306,11 +348,7 @@ impl Engine {
                         .iter()
                         .find_map(|pt| codec_of_pt(&pc.rtc, **pt).filter(|(c, _)| *c != Codec::Rtx))
                         .unwrap_or((Codec::Other, ""));
-                    let pt_codecs = media
-                        .remote_pts()
-                        .iter()
-                        .filter_map(|pt| codec_of_pt(&pc.rtc, **pt).map(|(c, _)| (**pt, c)))
-                        .collect();
+                    let pt_codecs = media_pt_codecs(&pc.rtc, media);
                     bound = Some((i, ti, *mid, *kind, codec, mime, pt_codecs));
                     break;
                 }
@@ -564,6 +602,7 @@ impl Engine {
             layer_rates: track.info.layers.iter().map(|l| u64::from(l.bitrate)).collect(),
             available: track.encodings.iter().map(|e| (e.codec, e.layer)).collect(),
             adaptive_stream: adaptive,
+            encrypted: track.info.encryption != pb::encryption::Type::None as i32,
         };
         let sid = track.info.sid.clone();
         let publisher = track.publisher;
