@@ -142,6 +142,17 @@ impl Engine {
         if !msids.is_empty() {
             sdp = crate::pc::rewrite_msids(&sdp, &msids);
         }
+        let no_red: Vec<String> = crate::pc::offered_audio_tracks(&sd.sdp)
+            .into_iter()
+            .filter(|(mid, cid)| {
+                self.offered_track_info(pid, mid, cid)
+                    .is_some_and(|i| !crate::media::red_enabled(i))
+            })
+            .map(|(mid, _)| mid)
+            .collect();
+        if !no_red.is_empty() {
+            sdp = crate::pc::demote_red(&sdp, &no_red);
+        }
         p.send(Resp::Answer(pb::SessionDescription {
             r#type: "answer".into(),
             sdp,
@@ -156,6 +167,34 @@ impl Engine {
                 r#final: i + 1 == n,
             }));
         }
+    }
+
+    /// The track an offered m-section `mid` (msid track id `cid`) publishes:
+    /// already bound to it, else the pending AddTrackRequest it will bind to
+    /// (as `match_unbound_media` matches them). str0m raises MediaAdded only
+    /// once the connection is up, so the first answer goes out before binding.
+    fn offered_track_info(&self, pid: Pid, mid: &str, cid: &str) -> Option<&pb::TrackInfo> {
+        let p = self.parts.get(&pid)?;
+        let bound = p
+            .published
+            .iter()
+            .filter_map(|k| self.tracks.get(k))
+            .find(|t| t.mids.iter().any(|(m, _)| m.to_string() == mid))
+            .map(|t| &t.info);
+        let audio = pb::TrackType::Audio as i32;
+        bound
+            .or_else(|| {
+                p.pending_tracks
+                    .iter()
+                    .find(|t| t.cid == cid || t.info.codecs.iter().any(|c| c.cid == cid))
+                    .map(|t| &t.info)
+            })
+            .or_else(|| {
+                p.pending_tracks
+                    .iter()
+                    .find(|t| t.info.r#type == audio)
+                    .map(|t| &t.info)
+            })
     }
 
     fn on_trickle(&mut self, pid: Pid, t: pb::TrickleRequest) {

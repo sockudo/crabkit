@@ -372,6 +372,7 @@ impl Engine {
             layer_rates: t.info.layers.iter().map(|l| u64::from(l.bitrate)).collect(),
             available: t.encodings.iter().map(|e| (e.codec, e.layer)).collect(),
             adaptive_stream: adaptive,
+            encrypted: t.info.encryption != pb::encryption::Type::None as i32,
         };
         let desired_max = if adaptive && t.kind == MediaKind::Video { 0 } else { 3 };
         let (publisher, sid, notified) = (t.publisher, t.info.sid.clone(), t.first_subscriber_notified);

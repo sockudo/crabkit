@@ -7,6 +7,7 @@
 pub mod audio_level;
 pub mod codec;
 pub mod munger;
+pub mod red;
 pub mod selector;
 
 pub use codec::Codec;
