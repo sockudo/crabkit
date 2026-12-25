@@ -40,34 +40,41 @@ func main() {
 		mu        sync.Mutex
 		samples   []time.Duration
 		measuring atomic.Bool
-		received  atomic.Int64
+		readers   sync.WaitGroup
 		ready     sync.WaitGroup
 	)
 	ready.Add(*subs)
+	readers.Add(*subs)
 	subRooms := make([]*lksdk.Room, 0, *subs)
 	for i := 0; i < *subs; i++ {
 		var once sync.Once
 		cb := &lksdk.RoomCallback{ParticipantCallback: lksdk.ParticipantCallback{
 			OnTrackSubscribed: func(track *webrtc.TrackRemote, _ *lksdk.RemoteTrackPublication, _ *lksdk.RemoteParticipant) {
-				once.Do(ready.Done)
-				go func() {
-					local := make([]time.Duration, 0, 1<<16)
-					defer func() { mu.Lock(); samples = append(samples, local...); mu.Unlock() }()
-					for {
-						pkt, _, err := track.ReadRTP()
-						if err != nil {
-							return
+				once.Do(func() {
+					ready.Done()
+					go func() {
+						defer readers.Done()
+						seen := make(map[uint64]bool)
+						local := make([]time.Duration, 0, 1<<16)
+						defer func() { mu.Lock(); samples = append(samples, local...); mu.Unlock() }()
+						for {
+							pkt, _, err := track.ReadRTP()
+							if err != nil {
+								return
+							}
+							if len(pkt.Payload) < 18 {
+								continue
+							}
+							sent := int64(binary.BigEndian.Uint64(pkt.Payload[2:10]))
+							// Count only marked packets, including those still in flight at stop.
+							id := binary.BigEndian.Uint64(pkt.Payload[10:18])
+							if id != 0 && !seen[id] {
+								seen[id] = true
+								local = append(local, time.Duration(time.Now().UnixNano()-sent))
+							}
 						}
-						if len(pkt.Payload) < 10 {
-							continue
-						}
-						sent := int64(binary.BigEndian.Uint64(pkt.Payload[2:10]))
-						if measuring.Load() {
-							local = append(local, time.Duration(time.Now().UnixNano()-sent))
-							received.Add(1)
-						}
-					}
-				}()
+					}()
+				})
 			},
 		}}
 		r, err := lksdk.ConnectToRoom(*url, info(fmt.Sprintf("sub-%d", i)), cb, lksdk.WithAutoSubscribe(true))
@@ -89,9 +96,11 @@ func main() {
 		log.Fatal(err)
 	}
 
-	var sent atomic.Int64
+	var sent int64
+	done := make(chan struct{})
 	stop := make(chan struct{})
 	go func() {
+		defer close(done)
 		payload := make([]byte, 1200)
 		payload[0] = 0x10 // VP8: S=1, PID=0
 		payload[1] = 0x00 // P=0 → keyframe (every packet decodes as a frame start)
@@ -107,11 +116,17 @@ func main() {
 			}
 			ts += 90000 / uint32(*fps)
 			for i := 0; i < *pktsPerFrame; i++ {
+				count := measuring.Load()
+				if count {
+					binary.BigEndian.PutUint64(payload[10:18], uint64(sent+1))
+				} else {
+					binary.BigEndian.PutUint64(payload[10:18], 0)
+				}
 				binary.BigEndian.PutUint64(payload[2:10], uint64(time.Now().UnixNano()))
 				seq++
 				p := &rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: ts, Marker: i == *pktsPerFrame-1}, Payload: payload}
-				if err := track.WriteRTP(p, nil); err == nil && measuring.Load() {
-					sent.Add(1)
+				if err := track.WriteRTP(p, nil); err == nil && count {
+					sent++
 				}
 			}
 		}
@@ -129,12 +144,13 @@ func main() {
 	time.Sleep(*dur)
 	measuring.Store(false)
 	close(stop)
+	<-done
 	time.Sleep(500 * time.Millisecond)
 	for _, r := range subRooms {
 		r.Disconnect()
 	}
 	pub.Disconnect()
-	time.Sleep(300 * time.Millisecond)
+	readers.Wait()
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -143,10 +159,10 @@ func main() {
 	}
 	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
 	q := func(p float64) time.Duration { return samples[int(float64(len(samples)-1)*p)] }
-	expected := sent.Load() * int64(*subs)
+	expected := sent * int64(*subs)
 	loss := 0.0
 	if expected > 0 {
-		loss = 100 * (1 - float64(received.Load())/float64(expected))
+		loss = 100 * (1 - float64(len(samples))/float64(expected))
 	}
 	fmt.Printf("subscribers=%d rate=%d pkt/s/sub samples=%d loss=%.3f%%\n", *subs, *fps**pktsPerFrame, len(samples), loss)
 	fmt.Printf("latency p50=%v p90=%v p99=%v p99.9=%v max=%v\n", q(0.5), q(0.9), q(0.99), q(0.999), samples[len(samples)-1])
