@@ -5,6 +5,8 @@
 # livekit-server). Signaling (port 7880) goes through your load balancer or
 # ingress with WebSocket support; media goes straight to the node.
 #
+# This example pins the 0.1.0 release. For a Tokio build, change the image,
+# use seccompProfile.type: RuntimeDefault, remove localhostProfile and skip step 1.
 # Before applying:
 #   1. Install deploy/seccomp-io-uring.json on every node as
 #      /var/lib/kubelet/seccomp/profiles/crabkit-io-uring.json

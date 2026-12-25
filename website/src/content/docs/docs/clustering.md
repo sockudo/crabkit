@@ -39,11 +39,12 @@ possible.
 
 ## Redis
 
-crabkit has its own pipelined Redis client on io_uring:
+Crabkit uses redis-rs on the control runtime.
 
 - **Standalone**, **Cluster** (hash slots, `MOVED`/`ASK`) and **Sentinel**
   (primary watch with failover).
-- **RESP3** via `HELLO 3`, falling back to RESP2.
+- **RESP3** for standalone commands with RESP2 fallback. Classic standalone
+  subscriptions use RESP2. Cluster subscriptions use RESP3.
 
 ```yaml
 redis:
@@ -54,6 +55,34 @@ redis:
   sentinel_master_name: mymaster
   sentinel_addresses: [sentinel-0:26379, sentinel-1:26379]
 ```
+
+### Redis and Valkey TLS
+
+Plaintext remains the default. To require a verified connection and present
+a client certificate, set the following fields in the server configuration.
+
+```yaml
+redis:
+  address: "10.0.0.8:6379"
+  tls:
+    enabled: true
+    server_name: cache.example.org
+    ca_cert_file: /etc/crabkit/ca.pem
+    client_cert_file: /etc/crabkit/client.pem
+    client_key_file: /etc/crabkit/client.key
+```
+
+Use PEM files readable by the service account. Mount the private key as a
+secret. Omit both client files for server-only TLS and omit the CA file
+to use system roots. The legacy `redis.use_tls: true` also enables verified
+TLS with system roots. The server and `list-nodes` use the same settings.
+
+A standalone endpoint can use `server_name` to verify a DNS name while
+dialing an IP address. Otherwise the address determines the expected
+certificate name. For Cluster and Sentinel, omit `server_name` and include
+every advertised hostname or IP in the corresponding certificate. Crabkit
+rejects a name override in those modes and rejects `insecure: true` when TLS
+is enabled. A failed TLS handshake never falls back to plaintext.
 
 ### psrpc
 

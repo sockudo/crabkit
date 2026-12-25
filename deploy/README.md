@@ -6,7 +6,7 @@ This directory holds what you need to run crabkit as a fleet:
 |---|---|
 | [Releases](https://github.com/sockudo/crabkit/releases) | Linux executables: `x86_64` and `aarch64`, glibc (2.28+) and static musl, with checksums and separate debug info |
 | [`../Dockerfile`](../Dockerfile) | Release image (distroless, non-root) |
-| [`seccomp-io-uring.json`](seccomp-io-uring.json) | Container seccomp profile: the default profile plus `io_uring_setup/enter/register`, which Docker's and containerd's defaults block |
+| [`seccomp-io-uring.json`](seccomp-io-uring.json) | Legacy profile for io_uring images (0.1.0). Tokio builds use the runtime default. |
 | [`kubernetes/crabkit.yaml`](kubernetes/crabkit.yaml) | DaemonSet on the host network, probes, drain-aware rollout, PodDisruptionBudget |
 | [`crabkit.service`](crabkit.service) | systemd unit for VMs and bare metal |
 

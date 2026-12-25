@@ -94,7 +94,7 @@ The `deploy/` folder ships in every release archive:
 
 | File | What it is |
 |---|---|
-| `seccomp-io-uring.json` | Container seccomp profile: the default plus `io_uring_setup/enter/register` |
+| `seccomp-io-uring.json` | Legacy profile for io_uring images (0.1.0). Tokio builds use the runtime default. |
 | `kubernetes/crabkit.yaml` | DaemonSet on the host network, probes, drain-aware rollout, PodDisruptionBudget |
 | `crabkit.service` | systemd unit for VMs and bare metal |
 

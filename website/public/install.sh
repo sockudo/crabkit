@@ -55,7 +55,7 @@ need tar
 need uname
 
 # platform
-[ "$(uname -s)" = Linux ] || die "crabkit runs on Linux only (it is built on io_uring); this is $(uname -s)"
+[ "$(uname -s)" = Linux ] || die "crabkit runs on Linux only; this is $(uname -s)"
 
 case "$(uname -m)" in
 x86_64 | amd64) ARCH=x86_64 ;;
@@ -79,15 +79,6 @@ if [ "$ARCH" = x86_64 ] && [ -r /proc/cpuinfo ]; then
 	done
 fi
 
-# io_uring: 5.19+ recommended
-kernel="$(uname -r)"
-kmaj="${kernel%%.*}"
-kmin="${kernel#*.}"
-kmin="${kmin%%[!0-9]*}"
-if [ "$kmaj" -lt 5 ] 2>/dev/null || { [ "$kmaj" -eq 5 ] && [ "$kmin" -lt 19 ]; } 2>/dev/null; then
-	warn "kernel $kernel is older than 5.19; crabkit needs io_uring and 5.19+ is recommended"
-fi
-
 # version
 if [ -z "$VERSION" ]; then
 	latest="$(fetch_url "https://github.com/$REPO/releases/latest")" || die "could not look up the latest release"
@@ -101,6 +92,16 @@ case "$VERSION" in
 v*) ;;
 *) VERSION="v$VERSION" ;;
 esac
+
+if [ "$VERSION" = v0.1.0 ]; then
+	kernel="$(uname -r)"
+	kmaj="${kernel%%.*}"
+	kmin="${kernel#*.}"
+	kmin="${kmin%%[!0-9]*}"
+	if [ "$kmaj" -lt 5 ] 2>/dev/null || { [ "$kmaj" -eq 5 ] && [ "$kmin" -lt 19 ]; } 2>/dev/null; then
+		warn "kernel $kernel is older than 5.19; crabkit needs io_uring and 5.19+ is recommended"
+	fi
+fi
 
 TARGET="$ARCH-unknown-linux-$LIBC"
 NAME="crabkit-$VERSION-$TARGET"
