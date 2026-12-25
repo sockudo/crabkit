@@ -81,11 +81,12 @@ const suites = [
   <section class="section alt" id="rewrite">
     <div class="wrap">
       <div class="section-head narrow" data-reveal>
-        <h2>Same protocol, different engine</h2>
+        <h2>Inside the current source build</h2>
         <p>
-          crabkit isn't a fork. It's a rewrite from the wire protocol up, which reads the same config and answers the
-          same requests as livekit-server, on a runtime built for one job: moving packets from one publisher to many
-          subscribers across every core.
+          Each media shard runs on its own Tokio thread. A separate pool handles HTTP requests through Axum,
+          Redis connections and webhook delivery. These changes are available
+          <a href="/docs/installation/#from-source">from source</a>.
+          See how <a href="/docs/benchmarks/#tokio-and-compio">Tokio compares with Compio</a>.
         </p>
       </div>
       <div class="two engine-grid">
@@ -203,11 +204,10 @@ curl -fsSL https://crabkit.sockudo.io/install.sh | sh
 crabkit --dev</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="t-docker" aria-labelledby="tab-docker" hidden>
-          <pre><code><span class="c"># 0.1.0 uses io_uring and needs the seccomp profile</span>
-curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
-docker run --rm --network host \
-  --security-opt seccomp=seccomp-io-uring.json \
-  sockudo/crabkit --dev</code></pre>
+          <pre><code><span class="c"># build the Tokio image from source</span>
+git clone https://github.com/sockudo/crabkit && cd crabkit
+docker build -t crabkit:local .
+docker run --rm --network host crabkit:local --dev</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="t-src" aria-labelledby="tab-src" hidden>
           <pre><code><span class="c"># current stable Rust</span>

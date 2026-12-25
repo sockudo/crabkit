@@ -6,8 +6,18 @@ All notable changes to crabkit are recorded here. crabkit follows
 
 ## Unreleased
 
+### Changed
+
+- Media shards now run on single-threaded Tokio runtimes. A separate
+  multithreaded runtime runs Axum, redis-rs and webhook delivery. Containers
+  built from source can use the default seccomp profile.
+- A configured Redis endpoint must be reachable at startup, including in
+  standalone mode. Check connectivity before replacing a running node.
+
 ### Added
 
+- [Redis and Valkey mutual TLS](README.md#redis-and-valkey-tls) for the server
+  and `list-nodes`. Plaintext remains the default.
 - `install.sh`: `curl -fsSL https://crabkit.sockudo.io/install.sh | sh` installs
   the latest (or a given) release for the host's architecture after checking it
   against `SHA256SUMS`. Attached to each release.

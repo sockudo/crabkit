@@ -41,6 +41,18 @@ and where possible against upstream livekit-server in the same setup.
 | `crabkit-redis` and `crabkit-psrpc` live tests: cluster routing and a live slot migration, Sentinel failover, claimed queue RPCs across two servers, recovery after pub/sub connections are killed | pass |
 | Workspace unit tests and protocol fuzzers | pass |
 
+## Valkey with mandatory client certificates
+
+Run `e2e/run-valkey-mtls.sh` from the repository root with OpenSSL and a
+TLS-enabled `valkey-server` on your path. The script generates temporary
+certificates and starts an isolated Valkey instance on loopback. Set
+`VALKEY_TLS_PORT` if port 16479 is in use.
+
+The test checks commands and pub/sub with mutual TLS. It also checks that
+a missing client identity, an untrusted CA, a mismatched server name or IP,
+and a plaintext connection cannot complete a command. The script runs the
+integration case that a normal workspace test skips.
+
 ## Run them yourself
 
 ```sh

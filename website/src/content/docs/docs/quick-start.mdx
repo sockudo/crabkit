@@ -6,7 +6,8 @@ description: Run crabkit in development mode and connect a LiveKit client.
 import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 This gets a single crabkit node running on your machine with development keys,
-then connects a client to it.
+then connects a client to it. Choose **Docker** or **From source** for Tokio and Redis
+mutual TLS. The install script downloads the latest release.
 
 <Steps>
 
@@ -21,13 +22,14 @@ then connects a client to it.
      </TabItem>
      <TabItem label="Docker">
      ```sh
-     curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
-     alias crabkit='docker run --rm --network host --security-opt seccomp=seccomp-io-uring.json sockudo/crabkit'
+     git clone https://github.com/sockudo/crabkit && cd crabkit
+     docker build -t crabkit:local .
+     alias crabkit='docker run --rm --network host crabkit:local'
      ```
      </TabItem>
      <TabItem label="From source">
      ```sh
-     # stable Rust with edition 2024 support (1.85+)
+     # current stable Rust, cmake and clang
      git clone https://github.com/sockudo/crabkit && cd crabkit
      cargo build --release -p crabkit-server
      sudo install -m755 target/release/crabkit /usr/local/bin/crabkit

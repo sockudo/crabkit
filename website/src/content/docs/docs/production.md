@@ -80,10 +80,10 @@ of the traffic, so crabkit checks first.
 | Failure | What happens |
 |---|---|
 | A node dies | Its heartbeat stops. After `node_dead_after`, the next join for each of its rooms reassigns the room atomically, by compare-and-set in Redis, so two nodes cannot both take it. Clients reconnect through the SDKs' resume and reconnect. |
-| Redis unreachable or slow | Commands time out after 2 s (connect 3 s), and connections use TCP keepalive. Rooms already on a node keep working, and accept new participants for `node_dead_after`. Joins for rooms that aren't local get a retryable 503 rather than a second copy of the room. `/readyz` turns 503. Reconnects use jittered backoff. |
+| Redis unreachable or slow | After startup, Redis commands have a five-second overall deadline. Failed heartbeats make `/readyz` return 503. Existing calls continue. For up to `node_dead_after`, the node can still admit participants to local rooms. Other joins receive a retryable 503. |
 | One node cut off from Redis (split brain) | Past `node_dead_after` the others may take its rooms over, so it refuses new participants for them (retryable 503) while its existing calls continue. When it reaches Redis again it checks each room; rooms another node owns now are evicted. Their participants get `STATE_MISMATCH` and `RECONNECT`, as livekit-server sends for a session it lost, and the SDKs rejoin on the owner. |
-| Redis Cluster primary fails | Redis promotes its replica (typically 2–3 s). crabkit re-reads the topology after each failure and every second while sharded subscriptions are down, prefers a healthy primary over the failed one Redis still lists, and moves commands and subscriptions about a second after the promotion. Commands back off and retry meanwhile. |
-| Redis down at startup | With Redis Cluster or Sentinel, the node exits instead of running alone next to the cluster. With a standalone address it starts, stays unready and refuses rooms until Redis answers. |
+| Redis Cluster primary fails | After Redis promotes a replica, redis-rs updates command routing. Crabkit reconnects and restores subscriptions. Recovery time depends on cluster election and connectivity. |
+| Redis down at startup | On `main`, the node exits if it cannot connect to a configured Redis endpoint. This includes standalone Redis, Sentinel and Cluster. Check the endpoint, credentials and certificate paths before restarting. |
 | Webhook endpoint slow or down | Each URL has its own ordered queue (1000 events) and a 10 s timeout per attempt, with 3 attempts. When a queue is full, events are dropped and counted, so memory stays bounded. |
 | Connection floods | Per-shard and per-IP connection caps. Header, body and idle deadlines. ICE-TCP sockets need a frame within 5 s; TURN streams need their first message within 10 s. Malformed or ambiguous HTTP framing is rejected. |
 | A core's thread fails | The process exits so the supervisor restarts it, instead of silently losing the rooms on that core. |
@@ -94,7 +94,6 @@ The `deploy/` folder ships in every release archive:
 
 | File | What it is |
 |---|---|
-| `seccomp-io-uring.json` | Legacy profile for io_uring images (0.1.0). Tokio builds use the runtime default. |
 | `kubernetes/crabkit.yaml` | DaemonSet on the host network, probes, drain-aware rollout, PodDisruptionBudget |
 | `crabkit.service` | systemd unit for VMs and bare metal |
 

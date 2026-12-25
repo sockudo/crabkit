@@ -5,12 +5,9 @@
 # livekit-server). Signaling (port 7880) goes through your load balancer or
 # ingress with WebSocket support; media goes straight to the node.
 #
-# This example pins the 0.1.0 release. For a Tokio build, change the image,
-# use seccompProfile.type: RuntimeDefault, remove localhostProfile and skip step 1.
-# Before applying:
-#   1. Install deploy/seccomp-io-uring.json on every node as
-#      /var/lib/kubelet/seccomp/profiles/crabkit-io-uring.json
-#      (the runtime's default profile blocks io_uring).
+# Before applying, create the crabkit namespace if needed, then:
+#   1. Build the top-level Dockerfile and replace the example image below
+#      with its registry reference. Pin a digest in production.
 #   2. Create the config Secret:
 #        kubectl -n crabkit create secret generic crabkit-config --from-file=livekit.yaml
 #   3. Label the media nodes: kubectl label node <name> crabkit/media=true
@@ -53,11 +50,10 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         seccompProfile:
-          type: Localhost
-          localhostProfile: profiles/crabkit-io-uring.json
+          type: RuntimeDefault
       containers:
         - name: crabkit
-          image: ghcr.io/sockudo/crabkit:0.1.0 # or sockudo/crabkit:0.1.0 on Docker Hub; pin a digest in production
+          image: registry.example.com/crabkit:tokio # replace with your build
           args: ["--config", "/etc/crabkit/livekit.yaml"]
           env:
             - name: NODE_IP

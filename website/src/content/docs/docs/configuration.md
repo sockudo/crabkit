@@ -3,8 +3,8 @@ title: Configuration
 description: How crabkit reads livekit-server's configuration, and the crabkit-only settings.
 ---
 
-crabkit reads livekit-server's configuration format. Every LiveKit key keeps its
-meaning, so your existing `livekit.yaml` is the starting point.
+Start with your existing `livekit.yaml`. For deployments using Redis, check
+the [TLS settings](#redis-transport) before starting a node.
 
 ## Sources and precedence
 
@@ -37,9 +37,24 @@ APIxxxxxxxx = "<secret of 32+ characters>"
 max_drain_time = "30m"
 ```
 
-## crabkit settings
+## Redis transport
 
-For Redis client certificates and server verification, see [Redis and Valkey TLS](/docs/clustering/#redis-and-valkey-tls).
+Source builds support these settings for the server and `list-nodes`.
+
+| Setting | Behaviour |
+| --- | --- |
+| `redis.tls.enabled` | Set to `true` to enable TLS and read the certificate settings below. Defaults to `false`. |
+| `redis.tls.ca_cert_file` | PEM file with trusted CA certificates. Omit to use system roots. |
+| `redis.tls.client_cert_file` and `redis.tls.client_key_file` | Supply both PEM paths for mutual TLS or omit both for server authentication only. |
+| `redis.tls.server_name` | Override the expected certificate name for a standalone address. Leave unset for Sentinel and Cluster. |
+| `redis.tls.insecure` | Rejected when `redis.tls.enabled` is true. |
+| `redis.use_tls` | Legacy switch for TLS with system roots when `redis.tls.enabled` is false. |
+
+If both switches are off, the connection is plaintext even if you supply
+certificate paths. See [Redis and Valkey TLS](/docs/clustering/#redis-and-valkey-tls)
+for a working configuration.
+
+## crabkit settings
 
 These live under `crabkit:` and are all optional. Defaults are shown.
 

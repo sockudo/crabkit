@@ -44,6 +44,17 @@ UDP Ports
 This is what lets crabkit steer each participant's media straight to the core
 that owns it. See [Architecture](/docs/architecture/).
 
+## Check Redis before switching nodes
+
+On the development branch, a node exits if it cannot connect to a configured
+Redis endpoint during startup. Run `crabkit --config livekit.yaml list-nodes`
+as the service user with the same network access and certificate mounts.
+
+If you use TLS, check the [certificate settings](/docs/clustering/#redis-and-valkey-tls).
+Crabkit rejects `redis.tls.insecure: true` when `redis.tls.enabled` is set.
+With Sentinel or Cluster, each server must present a certificate valid for
+its advertised address.
+
 ## Gradual rollout in a cluster
 
 If your livekit-server nodes share a Redis, you can add crabkit nodes to the same

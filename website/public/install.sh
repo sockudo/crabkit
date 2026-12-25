@@ -99,7 +99,7 @@ if [ "$VERSION" = v0.1.0 ]; then
 	kmin="${kernel#*.}"
 	kmin="${kmin%%[!0-9]*}"
 	if [ "$kmaj" -lt 5 ] 2>/dev/null || { [ "$kmaj" -eq 5 ] && [ "$kmin" -lt 19 ]; } 2>/dev/null; then
-		warn "kernel $kernel is older than 5.19; crabkit needs io_uring and 5.19+ is recommended"
+		warn "crabkit v0.1.0 recommends Linux 5.19 or newer (found $kernel)"
 	fi
 fi
 
@@ -161,6 +161,6 @@ cat <<EOF
   Your config: crabkit --config livekit.yaml
   Docs:       https://crabkit.sockudo.io/docs/quick-start/
 
-  Deployment files (systemd, Kubernetes, seccomp) ship in the release archive:
+  Deployment files (systemd, Kubernetes) ship in the release archive:
   $BASE/$NAME.tar.gz
 EOF
