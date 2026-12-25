@@ -5,8 +5,8 @@
 #   dist/amd64/crabkit  dist/arm64/crabkit   (extracted release binaries)
 #   docker buildx build -f deploy/Dockerfile.release --platform linux/amd64,linux/arm64 .
 #
-# Run with host networking and the io_uring seccomp profile:
-#   docker run --network host --security-opt seccomp=deploy/seccomp-io-uring.json \
+# Run with host networking:
+#   docker run --network host \
 #     -v $PWD/livekit.yaml:/etc/crabkit/livekit.yaml:ro sockudo/crabkit
 FROM gcr.io/distroless/static-debian12:nonroot
 ARG TARGETARCH

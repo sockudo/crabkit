@@ -11,13 +11,10 @@ crabkit-psrpc.workspace = true
 crabkit-redis.workspace = true
 crabkit-webhook.workspace = true
 crabkit-auth.workspace = true
-compio = { workspace = true, features = ["runtime", "time"] }
+tokio.workspace = true
 bytes.workspace = true
 tracing.workspace = true
 rustc-hash.workspace = true
 fastrand.workspace = true
 sonic-rs.workspace = true
 aws-lc-rs.workspace = true
-
-[dev-dependencies]
-compio = { workspace = true, features = ["runtime", "time", "macros"] }

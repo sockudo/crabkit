@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A drop-in, LiveKit-compatible SFU written in Rust.</b><br>
-  Thread-per-core on io_uring · sans-IO WebRTC · works with the official LiveKit SDKs
+  Thread-per-core media on Tokio · sans-IO WebRTC · works with the official LiveKit SDKs
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue.svg"></a>
   <img alt="Status: early-stage" src="https://img.shields.io/badge/status-early--stage-orange.svg">
-  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux%20(io__uring)-lightgrey.svg">
+  <img alt="Platform: Linux" src="https://img.shields.io/badge/platform-linux-lightgrey.svg">
   <a href="https://github.com/sockudo"><img alt="Part of the Sockudo family" src="https://img.shields.io/badge/family-sockudo-8A2BE2.svg"></a>
 </p>
 
@@ -30,9 +30,9 @@ crabkit is a WebRTC media server that speaks LiveKit's protocol. It uses the sam
 API and webhooks** as `livekit-server`, so you can swap the binary and keep your
 clients, backend and infrastructure as they are.
 
-It is built on [compio](https://github.com/compio-rs/compio) (io_uring,
-thread-per-core), [str0m](https://github.com/algesten/str0m) (sans-IO WebRTC) and
-[sockudo-ws](https://github.com/sockudo/sockudo-ws).
+Each media shard runs [str0m](https://github.com/algesten/str0m) on a dedicated
+[Tokio](https://tokio.rs/) thread. A multithreaded Tokio runtime handles Axum
+HTTP routes, Redis connections and webhook delivery.
 
 > [!WARNING]
 > **Early-stage (v0.1).** crabkit passes LiveKit's own integration suites (see
@@ -44,10 +44,7 @@ thread-per-core), [str0m](https://github.com/algesten/str0m) (sans-IO WebRTC) an
 
 - **Drop-in.** Point it at your existing `livekit.yaml`. Client SDKs, server
   SDKs, Agents, and the egress, ingress and SIP workers all work unchanged.
-- **Fast at fan-out.** At 250 subscribers in one room it has about **2.8× lower
-  p50 latency** and **half the memory** of livekit-server on the same 4 cores
-  ([benchmarks](#benchmarks)).
-- **Nothing shared on the media path.** Each core runs its own io_uring
+- **Shard-local media.** Each core runs its own Tokio
   runtime, UDP port and rooms. Large rooms spread their subscribers across
   cores, and each packet crosses cores once per core as a shared `Arc`.
 - **Mixes with livekit-server.** crabkit and livekit-server nodes can share one
@@ -58,7 +55,11 @@ thread-per-core), [str0m](https://github.com/algesten/str0m) (sans-IO WebRTC) an
 
 ## Benchmarks
 
-At 250 subscribers in one room, crabkit has **2.8× lower median latency**, a
+See the [Tokio and Compio comparison](bench/tokio.md) for measurements of the
+current media runtime and instructions for reproducing the test.
+
+The following results are for **crabkit 0.1.0 on Compio**. At 250 subscribers
+in one room, that release had **2.8× lower median latency**, a
 **2.9× lower p99**, **13% less CPU time** and **half the memory** of
 livekit-server on the same 4 cores. Join time is on par.
 
@@ -98,7 +99,7 @@ peak RSS.
 
 ## Quick start
 
-**Requirements:** Linux with io_uring (5.19+ recommended) on x86_64 or
+**Requirements:** Linux on x86_64 or
 aarch64. x86_64 builds target x86-64-v3 (AVX2; set in `.cargo/config.toml`).
 
 Install the latest release (detects the architecture, verifies the checksum):
@@ -108,19 +109,21 @@ curl -fsSL https://crabkit.sockudo.io/install.sh | sh
 crabkit --dev
 ```
 
-Or run the multi-arch image (`linux/amd64`, `linux/arm64`), from Docker Hub
-(`sockudo/crabkit`) or GHCR (`ghcr.io/sockudo/crabkit`):
+For a container built from this checkout, use the default seccomp profile.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
-docker run --rm --network host --security-opt seccomp=seccomp-io-uring.json sockudo/crabkit --dev
+docker build -t crabkit:local .
+docker run --rm --network host crabkit:local --dev
 ```
+
+The published 0.1.0 image uses io_uring and still needs its
+[release profile](deploy/seccomp-io-uring.json).
 
 [Releases](https://github.com/sockudo/crabkit/releases) also have the executables
 for `x86_64` and `aarch64`, linked against glibc 2.28+ or fully static (musl), with
 `SHA256SUMS`.
 
-To build from source you need stable Rust with edition 2024 support (1.85+):
+Build from source with the current stable Rust toolchain.
 
 ```sh
 git clone https://github.com/sockudo/crabkit && cd crabkit
@@ -170,7 +173,35 @@ UDP Ports
 7882-7913 - ICE/UDP
 ```
 
-Optional crabkit-only settings:
+### Redis and Valkey TLS
+
+Plaintext remains the default. To require a verified connection and present
+a client certificate, set the following fields in the server configuration.
+
+```yaml
+redis:
+  address: "10.0.0.8:6379"
+  tls:
+    enabled: true
+    server_name: cache.example.org
+    ca_cert_file: /etc/crabkit/ca.pem
+    client_cert_file: /etc/crabkit/client.pem
+    client_key_file: /etc/crabkit/client.key
+```
+
+Use PEM files readable by the service account. Mount the private key as a
+secret. Omit both client files for server-only TLS and omit the CA file
+to use system roots. The legacy `redis.use_tls: true` also enables verified
+TLS with system roots. The server and `list-nodes` use the same settings.
+
+A standalone endpoint can use `server_name` to verify a DNS name while
+dialing an IP address. Otherwise the address determines the expected
+certificate name. For Cluster and Sentinel, omit `server_name` and include
+every advertised hostname or IP in the corresponding certificate. Crabkit
+rejects a name override in those modes and rejects `insecure: true` when TLS
+is enabled. A failed TLS handshake never falls back to plaintext.
+
+### Shard and cluster settings
 
 ```yaml
 crabkit:
@@ -185,8 +216,8 @@ crabkit:
   node_cpu_limit: 0.9          # new rooms avoid nodes above this CPU load
   max_connections_per_shard: 0 # 0 = 90% of the fd limit, split across cores
   max_connections_per_ip: 0    # 0 = unlimited
-  http_idle_timeout: 120s
-  http_request_timeout: 30s
+  http_idle_timeout: 120s     # header wait is capped by http_request_timeout
+  http_request_timeout: 30s   # header and body stages each have a deadline
   cluster_keyspace: livekit    # or native: crabkit-only Redis layout that scales across Redis Cluster shards
 ```
 
@@ -378,8 +409,8 @@ Both need `roomAdmin` for the source room and the `destinationRoom` grant.
   AgentDispatch, egress UpdateLayout, SIP transfer and WHIP all work through
   any node.
 - **Redis client:** standalone, **Cluster** (hash slots, `MOVED`/`ASK`) and
-  **Sentinel** (primary watch with failover). It uses **RESP3** via `HELLO 3`
-  and falls back to RESP2.
+  **Sentinel** (primary watch with failover). Standalone commands negotiate RESP3 with
+  RESP2 fallback. Cluster subscriptions use RESP3.
 - **psrpc:** LiveKit's RPC framework over Redis pub/sub, wire-compatible with
   `livekit/psrpc` v0.8.x. It supports requests, claims and affinity bidding,
   queue RPCs (deduplicated with psrpc's `SET NX` lock), multi RPCs, streams,
@@ -456,23 +487,22 @@ and where possible against upstream livekit-server in the same setup:
 ## Architecture
 
 ```
-            SO_REUSEPORT :7880                      per-shard UDP port (7882 + n)
-                  │                                              │
-   ┌──────────────┼──────────────┐                ┌──────────────┼──────────────┐
-   │ shard 0 (core 0)            │   crossfire    │ shard 1 (core 1)            │
-   │  HTTP/WS (sockudo-ws)       │◄──── mesh ────►│  HTTP/WS                    │
-   │  Twirp RoomService          │  (control +    │  ...                        │
-   │  Engine:                    │   Arc packets) │  Engine:                    │
-   │   rooms hashed to shard 0   │                │   rooms hashed to shard 1   │
-   │   publisher PCs (str0m)     │                │   subscriber sessions of    │
-   │   subscriber sessions       │                │   large rooms on any shard  │
-   └─────────────────────────────┘                └─────────────────────────────┘
+  HTTP :7880 ──► Axum / Hyper       redis-rs       reqwest
+                  └───────── Tokio control pool ─────┘
+                                │
+                  ┌─────────────┴─────────────┐
+                  ▼                           ▼
+             Media shard 0               Media shard 1
+             Tokio LocalSet ◄─── mesh ──► Tokio LocalSet
+             rooms, sessions              rooms, sessions
+                  ▲                           ▲
+                  │                           │
+              UDP :7882                   UDP :7883
 ```
 
-- **Shards.** Each core runs one pinned compio/io_uring runtime. A room lives
-  on the shard chosen by `hash(room) % shards`. A WebSocket that lands on
-  another shard is handed over by fd duplication. Nothing on the media path
-  is shared or locked.
+- **Shards.** Each media core runs a single-threaded Tokio runtime and a
+  local task set. The shard at `hash(room) % shards` owns the room. Axum
+  routes the upgrade request before the room accepts the WebSocket.
 - **Multi-core fan-out.** A participant's subscriber connection and its
   downtracks form a `SubSession`. It stays on the room's shard until the room
   has more than `crabkit.fanout_threshold` (default 16) local subscribers.
@@ -480,12 +510,13 @@ and where possible against upstream livekit-server in the same setup:
   to each other shard once, as an `Arc`, and every shard encrypts and sends to
   its own subscribers in parallel.
 - **UDP.** Each shard owns a UDP port, so ICE candidates steer media straight
-  to the owning core. Receive runs on io_uring, and transmit is batched with
+  to the owning core. Tokio receives datagrams. Crabkit batches sends with
   `sendmmsg`: a fan-out burst costs one syscall per 64 packets.
 - **Zero-copy fan-out.** The payload is a shared `Arc<[u8]>`. Only the
   per-subscriber SRTP serialization copies it.
-- **Shared work on core 0.** Agent workers and the single psrpc pub/sub
-  connection run on core 0. Other cores send their requests there.
+- **Control plane.** Two to four Tokio workers handle HTTP, Redis I/O and
+  webhooks. Shard 0 owns agent state and the psrpc dispatcher. The other
+  shards send it requests over the control queue.
 
 ### Crates
 
@@ -495,12 +526,12 @@ and where possible against upstream livekit-server in the same setup:
 | `crabkit-protojson` | protojson in both LiveKit dialects (prost-reflect + sonic-rs) |
 | `crabkit-auth` | access tokens and grants (aws-lc-rs, sonic-rs) |
 | `crabkit-config` | `livekit.yaml` schema and defaults (serde-saphyr) |
-| `crabkit-rt` | thread-per-core runtime and cross-shard mesh (compio, crossfire) |
-| `crabkit-http` | HTTP/1.1 server and WebSocket upgrade (httparse, sockudo-ws) |
+| `crabkit-rt` | thread-per-core runtime and cross-shard mesh (Tokio, crossfire) |
+| `crabkit-http` | HTTP/1.1 server and WebSocket upgrade (Axum, Hyper, sockudo-ws) |
 | `crabkit-sfu` | sans-IO media logic: codecs and keyframes, RTP munger, simulcast selector, audio levels |
 | `crabkit-rtc` | shard engine: rooms, participants, str0m sessions, fan-out, dynacast, data |
-| `crabkit-webhook` | webhook delivery (cyper) |
-| `crabkit-redis` | pipelined Redis client on compio: RESP3/RESP2, Cluster, Sentinel, pub/sub |
+| `crabkit-webhook` | webhook delivery (reqwest) |
+| `crabkit-redis` | redis-rs integration for TLS, Cluster, Sentinel and pub/sub |
 | `crabkit-psrpc` | LiveKit psrpc over Redis pub/sub (requests, claims/affinity, queues, multi, streams) |
 | `crabkit-io` | IOInfo service: egress/ingress/SIP state in Redis, webhooks, validation, SIP trunk matching and dispatch rules |
 | `crabkit-turn` | embedded TURN server, sans-IO: STUN/TURN codec (RFC 5769 vectors), allocations, stateless credentials |

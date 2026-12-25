@@ -3,8 +3,7 @@ title: Installation
 description: Release binaries, container image, systemd and building from source.
 ---
 
-crabkit runs on Linux only, because it is built on io_uring. Kernel 5.19 or newer
-is recommended.
+Crabkit runs on Linux. Tokio builds use the default container seccomp profile.
 
 ## Install script
 
@@ -15,8 +14,7 @@ curl -fsSL https://crabkit.sockudo.io/install.sh | sh
 The script detects your architecture, downloads the latest release from GitHub,
 checks it against the release's `SHA256SUMS`, and installs `crabkit` to
 `/usr/local/bin` (using `sudo` if needed, or `~/.local/bin` without it). It
-refuses to install on a CPU without x86-64-v3 support and warns on kernels older
-than 5.19.
+refuses to install on a CPU without x86-64-v3 support and warns about kernel requirements for 0.1.0.
 
 | Variable | Flag | Default | Meaning |
 |---|---|---|---|
@@ -55,7 +53,7 @@ docker run -d --name crabkit --network host \
   sockudo/crabkit:0.1.0
 ```
 
-:::note[io_uring and seccomp]
+:::note[Version 0.1.0 only]
 Docker's and containerd's default seccomp profiles block `io_uring_setup`,
 `io_uring_enter` and `io_uring_register`. `deploy/seccomp-io-uring.json` is the
 default profile plus those three calls.

@@ -9,7 +9,7 @@ export default defineConfig({
     starlight({
       title: 'crabkit',
       description:
-        'A drop-in, LiveKit-compatible WebRTC SFU rewritten in Rust: thread-per-core on io_uring, sans-IO WebRTC, works with the official LiveKit SDKs.',
+        'A drop-in, LiveKit-compatible WebRTC SFU rewritten in Rust: thread-per-core on Tokio, sans-IO WebRTC, works with the official LiveKit SDKs.',
       logo: { src: './src/assets/mark.svg', alt: 'crabkit' },
       favicon: '/favicon.svg',
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/sockudo/crabkit' }],

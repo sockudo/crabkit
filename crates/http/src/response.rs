@@ -1,4 +1,5 @@
-use std::io::Write as _;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::IntoResponse;
 
 /// An HTTP response with a fully buffered body.
 #[derive(Debug, Clone)]
@@ -30,20 +31,20 @@ impl Response {
         self.body = body.into();
         self
     }
+}
 
-    /// Serialize head + body into `out` (appending).
-    pub fn encode(&self, keep_alive: bool, out: &mut Vec<u8>) {
-        out.reserve(128 + self.body.len());
-        let _ = write!(out, "HTTP/1.1 {} {}\r\n", self.status, status_text(self.status));
-        for (k, v) in &self.headers {
-            let _ = write!(out, "{k}: {v}\r\n");
+impl IntoResponse for Response {
+    fn into_response(self) -> axum::response::Response {
+        let mut response =
+            (StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), self.body).into_response();
+        let headers = response.headers_mut();
+        headers.remove("content-type");
+        for (name, value) in self.headers {
+            if let Ok(value) = HeaderValue::try_from(value) {
+                headers.append(name, value);
+            }
         }
-        let _ = write!(out, "content-length: {}\r\n", self.body.len());
-        if !keep_alive {
-            out.extend_from_slice(b"connection: close\r\n");
-        }
-        out.extend_from_slice(b"\r\n");
-        out.extend_from_slice(&self.body);
+        response
     }
 }
 

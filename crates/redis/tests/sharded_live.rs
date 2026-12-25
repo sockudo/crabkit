@@ -136,7 +136,7 @@ fn bin() -> Option<PathBuf> {
 async fn collect(rx: &Rx, d: Duration) -> Vec<Message> {
     let deadline = Instant::now() + d;
     let mut got = Vec::new();
-    while let Ok(Ok(m)) = compio::time::timeout_at(deadline, rx.recv()).await {
+    while let Ok(Ok(m)) = tokio::time::timeout_at(deadline.into(), rx.recv()).await {
         got.push(m);
     }
     got
@@ -197,7 +197,7 @@ async fn subscribe_all(ps: &PubSub, chans: &[String]) {
     }
 }
 
-#[compio::test]
+#[tokio::test]
 async fn sharded_pubsub_cluster() {
     let Some(bin) = bin() else { return };
     let mut srv = Servers::new(bin, "cluster");
@@ -287,7 +287,7 @@ async fn sharded_pubsub_cluster() {
     for ch in &gone {
         ps.unsubscribe(ch);
     }
-    compio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     let rest: Vec<String> = chans.iter().filter(|c| !gone.contains(c)).cloned().collect();
     roundtrip(&publisher, &rx, &rest, "after-unsubscribe").await;
     for ch in &gone {
@@ -304,7 +304,7 @@ async fn sharded_pubsub_cluster() {
     drop((ps, rx, sub, publisher));
 }
 
-#[compio::test]
+#[tokio::test]
 async fn sharded_pubsub_standalone_falls_back_to_classic() {
     let Some(bin) = bin() else { return };
     let mut srv = Servers::new(bin, "standalone");

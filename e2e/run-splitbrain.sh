@@ -32,7 +32,13 @@ trap 'kill $a $b 2>/dev/null || true; wait $a $b 2>/dev/null || true; stop_proxy
 for p in 7880 7890; do for _ in $(seq 1 50); do curl -s localhost:$p/ >/dev/null && break; sleep 0.1; done; done
 sleep 2   # first heartbeats
 node() { sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -o 'node=ND_[A-Za-z0-9]*' | head -1 | cut -d= -f2; }
-cd "$here" && SPLIT_URLS="ws://localhost:7880,ws://localhost:7890" SPLIT_NODE_A="$(node "$here/node-a.log")" \
+node_a=$(node "$here/node-a.log")
+node_b=$(node "$here/node-b.log")
+if [[ -z "$node_a" || -z "$node_b" || "$node_a" == "$node_b" ]]; then
+  echo "Expected distinct cluster node IDs, got '$node_a' and '$node_b'" >&2
+  exit 1
+fi
+cd "$here" && SPLIT_URLS="ws://localhost:7880,ws://localhost:7890" SPLIT_NODE_A="$node_a" \
   SPLIT_DEAD_AFTER=3s SPLIT_CUT="$kill_proxy" \
   SPLIT_HEAL="setsid socat TCP-LISTEN:$proxy_port,fork,reuseaddr TCP:127.0.0.1:6379 >/dev/null 2>&1 < /dev/null &" \
   go test -count=1 -run 'TestSplitBrainHeals' -v ./... "$@"

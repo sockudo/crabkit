@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tower.workspace = true
+
 crabkit-proto.workspace = true
 crabkit-protojson.workspace = true
 crabkit-auth.workspace = true
@@ -15,7 +20,7 @@ crabkit-rt.workspace = true
 crabkit-rtc.workspace = true
 crabkit-sfu.workspace = true
 crabkit-webhook.workspace = true
-compio = { workspace = true, features = ["net", "runtime", "time", "io"] }
+tokio.workspace = true
 crabkit-turn.workspace = true
 rustls.workspace = true
 rustc-hash.workspace = true
@@ -36,4 +41,3 @@ crabkit-redis.workspace = true
 crabkit-psrpc.workspace = true
 prost.workspace = true
 crabkit-io.workspace = true
-httparse.workspace = true

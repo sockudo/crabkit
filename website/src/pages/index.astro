@@ -7,11 +7,11 @@ import Fanout from '../components/Fanout.astro';
 const engine = [
   ['Language', 'Go, garbage collected', 'Rust, no garbage collector'],
   ['Concurrency', 'Goroutines over shared memory, with locks', 'One pinned runtime per core; nothing shared on the media path'],
-  ['Network I/O', 'Go netpoller (epoll)', 'io_uring receive, sendmmsg transmit: one syscall per 64 packets'],
+  ['Network I/O', 'Go netpoller (epoll)', 'Tokio receive, sendmmsg transmit: one syscall per 64 packets'],
   ['WebRTC', 'pion', 'str0m, a sans-IO WebRTC stack'],
   ['Fan-out', 'Per-subscriber writes', 'A packet crosses to each core once as an Arc; cores send in parallel'],
   ['Media ports', 'One UDP port, muxed', 'One UDP port per core, so ICE steers media to the right core'],
-  ['Redis', 'go-redis', 'Own pipelined client: RESP3, Cluster, Sentinel, sharded pub/sub'],
+  ['Redis', 'go-redis', 'redis-rs with TLS, Cluster, Sentinel, sharded pub/sub'],
 ];
 
 const suites = [
@@ -59,7 +59,7 @@ const suites = [
   <section class="section" id="benchmarks">
     <div class="wrap two">
       <div class="section-head" data-reveal>
-        <h2>Faster as rooms grow</h2>
+        <h2>Fan-out in version 0.1.0</h2>
         <p>
           One publisher, up to 250 subscribers in one room, both servers on the same 4 cores. The bigger the room, the
           wider the gap.
@@ -203,14 +203,14 @@ curl -fsSL https://crabkit.sockudo.io/install.sh | sh
 crabkit --dev</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="t-docker" aria-labelledby="tab-docker" hidden>
-          <pre><code><span class="c"># linux/amd64 and linux/arm64; io_uring needs the seccomp profile</span>
+          <pre><code><span class="c"># 0.1.0 uses io_uring and needs the seccomp profile</span>
 curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
 docker run --rm --network host \
   --security-opt seccomp=seccomp-io-uring.json \
   sockudo/crabkit --dev</code></pre>
         </div>
         <div class="panel" role="tabpanel" id="t-src" aria-labelledby="tab-src" hidden>
-          <pre><code><span class="c"># stable Rust 1.85+</span>
+          <pre><code><span class="c"># current stable Rust</span>
 git clone https://github.com/sockudo/crabkit && cd crabkit
 cargo build --release -p crabkit-server
 ./target/release/crabkit --dev</code></pre>

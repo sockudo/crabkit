@@ -40,39 +40,50 @@ pub struct Request {
 }
 
 impl Request {
-    pub(crate) fn from_parsed(req: &httparse::Request<'_, '_>) -> Self {
-        let target = req.path.unwrap_or("/");
-        let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let headers: Vec<(String, String)> = req
-            .headers
-            .iter()
-            .map(|h| {
-                (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).into_owned())
-            })
-            .collect();
-        let mut close = req.version == Some(0);
-        if let Some((_, v)) = headers.iter().find(|(k, _)| k == "connection") {
-            if v.eq_ignore_ascii_case("close") {
-                close = true;
-            } else if v.eq_ignore_ascii_case("keep-alive") {
-                close = false;
-            }
+    pub async fn read(
+        request: axum::extract::Request,
+        limit: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Self, crate::Response> {
+        use axum::http::header;
+        let (head, body) = request.into_parts();
+        let fail = |code| crate::Response::text(code, crate::status_text(code)).header("connection", "close");
+        if head.headers.contains_key(header::TRANSFER_ENCODING) && head.headers.contains_key(header::CONTENT_LENGTH) {
+            return Err(fail(400));
         }
+        if head
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+            .is_some_and(|n| n > limit as u64)
+        {
+            return Err(fail(413));
+        }
+        let bytes = tokio::time::timeout(timeout, axum::body::to_bytes(body, limit))
+            .await
+            .map_err(|_| fail(408))?
+            .map_err(|_| fail(413))?;
+        Ok(Self::from_http(head, bytes.into()))
+    }
+
+    fn from_http(head: axum::http::request::Parts, body: Vec<u8>) -> Self {
         Self {
-            method: Method::parse(req.method.unwrap_or("")),
-            path: path.to_owned(),
-            query: query.to_owned(),
-            headers,
-            body: Vec::new(),
-            close,
+            method: Method::parse(head.method.as_str()),
+            path: head.uri.path().to_owned(),
+            query: head.uri.query().unwrap_or_default().to_owned(),
+            headers: head
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str().to_owned(), String::from_utf8_lossy(value.as_bytes()).into_owned()))
+                .collect(),
+            body,
+            close: head.version == axum::http::Version::HTTP_10
+                || head.headers.get("connection").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"close")),
         }
     }
 
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
     /// First value of query parameter `name`, percent-decoded.
@@ -110,15 +121,13 @@ pub fn percent_decode(s: &str) -> Cow<'_, str> {
     while i < bytes.len() {
         match bytes[i] {
             b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => {
-                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                    (Some(h), Some(l)) => {
-                        out.push(h << 4 | l);
-                        i += 2;
-                    }
-                    _ => out.push(b'%'),
+            b'%' if i + 2 < bytes.len() => match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push(h << 4 | l);
+                    i += 2;
                 }
-            }
+                _ => out.push(b'%'),
+            },
             b => out.push(b),
         }
         i += 1;

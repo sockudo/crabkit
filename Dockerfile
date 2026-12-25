@@ -4,13 +4,8 @@
 #
 #   docker build -t crabkit .
 #   docker run --rm --network host \
-#     --security-opt seccomp=deploy/seccomp-io-uring.json \
 #     --ulimit nofile=1048576:1048576 \
 #     -v $PWD/livekit.yaml:/etc/crabkit/livekit.yaml:ro crabkit
-#
-# crabkit runs on io_uring. Docker's and containerd's default seccomp
-# profiles block the io_uring syscalls, so pass the profile shipped in
-# deploy/ (the default profile plus io_uring_setup/enter/register).
 #
 # On x86_64 the binary targets x86-64-v3 (AVX2), as set in .cargo/config.toml;
 # it builds for linux/arm64 as well.

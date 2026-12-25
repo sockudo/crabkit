@@ -94,7 +94,7 @@ pub async fn register(bus: &Bus, io: &IoRef) -> Result<(), Error> {
 /// Periodic housekeeping (ended egress sweep); run on one shard.
 pub async fn housekeeping(io: IoRef) {
     loop {
-        compio::time::sleep(crate::egress::SWEEP_INTERVAL).await;
+        tokio::time::sleep(crate::egress::SWEEP_INTERVAL).await;
         if let Err(e) = io.clean_ended_egress().await {
             tracing::warn!("could not clean egress info: {e}");
         }

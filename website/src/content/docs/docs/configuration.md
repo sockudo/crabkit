@@ -39,6 +39,8 @@ max_drain_time = "30m"
 
 ## crabkit settings
 
+For Redis client certificates and server verification, see [Redis and Valkey TLS](/docs/clustering/#redis-and-valkey-tls).
+
 These live under `crabkit:` and are all optional. Defaults are shown.
 
 ```yaml
@@ -76,7 +78,7 @@ crabkit:
 | `max_drain_time` | After the first SIGTERM, how long to wait for calls to end before closing rooms. |
 | `max_connections_per_shard` | TCP connection cap per core. |
 | `max_connections_per_ip` | TCP connection cap per client IP. |
-| `http_idle_timeout`, `http_request_timeout` | HTTP keep-alive and request deadlines. |
+| `http_idle_timeout`, `http_request_timeout` | Hyper limits the header wait to the shorter of the idle and request timeouts. Body reads have a separate request timeout. |
 
 ## LiveKit keys that matter most
 

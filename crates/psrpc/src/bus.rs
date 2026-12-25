@@ -263,9 +263,9 @@ impl Bus {
             streams: Default::default(),
             closed: Cell::new(false),
         });
-        compio::runtime::spawn(dispatch(Rc::downgrade(&inner), rx)).detach();
+        tokio::task::spawn_local(dispatch(Rc::downgrade(&inner), rx));
         if let Some(srx) = srx {
-            compio::runtime::spawn(dispatch(Rc::downgrade(&inner), srx)).detach();
+            tokio::task::spawn_local(dispatch(Rc::downgrade(&inner), srx));
         }
         Self { inner }
     }
@@ -383,7 +383,7 @@ impl Bus {
                         }
                         if opts.retry_wait > Duration::ZERO {
                             let w = opts.retry_wait.mul_f64(f64::from(1u32 << (attempt - 1).min(16)) * (1.0 + fastrand::f64()));
-                            compio::time::sleep(w).await;
+                            tokio::time::sleep(w).await;
                         }
                         timeout = if opts.double_timeout { timeout * 2 } else { timeout + opts.backoff };
                         attempt += 1;
@@ -450,7 +450,7 @@ impl Bus {
             Some(r) => r,
             None => {
                 let wait = res_rx.recv().fuse();
-                let t = compio::time::sleep(deadline.saturating_duration_since(Instant::now())).fuse();
+                let t = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).fuse();
                 futures_util::pin_mut!(wait, t);
                 futures_util::select_biased! {
                     r = wait => r.map_err(|_| Error::new(Code::Canceled, "client is closed"))?,
@@ -515,7 +515,7 @@ impl Bus {
                 _ => deadline,
             };
             let wait = res_rx.recv().fuse();
-            let t = compio::time::sleep(until.saturating_duration_since(Instant::now())).fuse();
+            let t = tokio::time::sleep(until.saturating_duration_since(Instant::now())).fuse();
             futures_util::pin_mut!(wait, t);
             futures_util::select_biased! {
                 r = wait => match r {
@@ -559,7 +559,7 @@ pub(crate) async fn select_server(
     loop {
         let c = claims.recv().fuse();
         let r = responses.recv().fuse();
-        let t = compio::time::sleep(until.saturating_duration_since(Instant::now())).fuse();
+        let t = tokio::time::sleep(until.saturating_duration_since(Instant::now())).fuse();
         futures_util::pin_mut!(c, r, t);
         futures_util::select_biased! {
             claim = c => {
@@ -633,7 +633,7 @@ async fn dispatch(inner: std::rc::Weak<Inner>, rx: AsyncRx<List<crabkit_redis::M
             Route::Requests(served) => {
                 let served = served.clone();
                 drop(routes);
-                compio::runtime::spawn(serve(inner, served, msg.payload)).detach();
+                tokio::task::spawn_local(serve(inner, served, msg.payload));
             }
             Route::StreamServer(served) => {
                 let served = served.clone();
@@ -690,7 +690,7 @@ async fn serve(inner: Rc<Inner>, s: Rc<Served>, payload: Vec<u8>) {
             return;
         }
         let wait = rx.recv_async().fuse();
-        let t = compio::time::sleep(deadline.saturating_duration_since(Instant::now())).fuse();
+        let t = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).fuse();
         futures_util::pin_mut!(wait, t);
         let granted = futures_util::select_biased! {
             g = wait => g.ok(),

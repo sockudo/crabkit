@@ -29,10 +29,10 @@ many subscribers, using every core, without a garbage collector or shared locks
 on the media path.
 
 - **Drop-in.** Point it at your existing `livekit.yaml`.
-- **Fast at fan-out.** At 250 subscribers in one room, about **2.8× lower median
+- **Fast at fan-out.** Version 0.1.0 at 250 subscribers in one room measured **2.8× lower median
   latency** and **half the memory** of livekit-server on the same 4 cores
   ([benchmarks](/docs/benchmarks/)).
-- **Nothing shared on the media path.** Each core runs its own io_uring runtime,
+- **Nothing shared on the media path.** Each core runs its own Tokio runtime,
   UDP port and rooms.
 - **Mixes with livekit-server.** Both kinds of node can share one Redis and serve
   each other's rooms.
@@ -50,7 +50,7 @@ on the media path.
 
 ## Requirements
 
-- Linux with io_uring (kernel 5.19 or newer recommended), on x86_64 or aarch64.
+- Linux on x86_64 or aarch64.
 - x86_64 builds target x86-64-v3 (AVX2).
 - Redis for multi-node clusters, as with livekit-server.
 

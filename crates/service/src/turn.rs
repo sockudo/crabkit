@@ -12,12 +12,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use compio::BufResult;
-use compio::io::{AsyncRead, AsyncWriteExt};
 use crabkit_proto as pb;
 use crabkit_rtc::queue::LocalQueue;
 use crabkit_turn::{Client, ClientAction, RelayId, Server, Transport};
 use rustc_hash::FxHashMap;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// TURN over TCP/TLS: time allowed for the handshake and first STUN message,
 /// and the longest silence afterwards (allocations last 10 minutes).
@@ -58,7 +57,13 @@ impl TurnShared {
 struct Relay {
     sock: Rc<UdpSocket>,
     // dropping the handle cancels the relay loop
-    _task: compio::runtime::JoinHandle<()>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self._task.abort();
+    }
 }
 
 /// One shard's TURN server and its sockets.
@@ -113,47 +118,44 @@ impl TurnShard {
         });
         for (local, sock) in recv {
             let turn = turn.clone();
-            let sock = compio::net::UdpSocket::from_std(sock)?;
-            compio::runtime::spawn(async move { turn.serve_udp(sock, local).await }).detach();
+            let sock = tokio::net::UdpSocket::from_std(sock)?;
+            tokio::task::spawn_local(async move { turn.serve_udp(sock, local).await });
         }
         for l in tls_listeners {
             let turn = turn.clone();
-            let l = compio::net::TcpListener::from_std(l)?;
+            let l = tokio::net::TcpListener::from_std(l)?;
             let limiter = limiter.clone();
-            compio::runtime::spawn(async move {
+            tokio::task::spawn_local(async move {
                 loop {
                     match l.accept().await {
                         Ok((stream, remote)) => {
                             let Some(guard) = limiter.admit(remote.ip()) else { continue };
                             let turn = turn.clone();
-                            compio::runtime::spawn(async move {
+                            tokio::task::spawn_local(async move {
                                 turn.serve_stream(stream, remote).await;
                                 drop(guard);
-                            })
-                            .detach();
+                            });
                         }
                         Err(e) => {
                             // EMFILE and friends: back off instead of spinning the core
                             tracing::warn!("turn accept: {e}");
-                            compio::time::sleep(Duration::from_millis(50)).await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
                     }
                 }
-            })
-            .detach();
+            });
         }
         let ticker = turn.clone();
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             loop {
-                compio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
                 let closed = ticker.server.borrow_mut().tick(Instant::now());
                 let mut relays = ticker.relays.borrow_mut();
                 for id in closed {
                     relays.remove(&id);
                 }
             }
-        })
-        .detach();
+        });
         Ok(turn)
     }
 
@@ -204,22 +206,20 @@ impl TurnShard {
             let port = self.next_port.get();
             self.next_port.set(if port >= hi { lo } else { port + 1 });
             let Ok(sock) = udp_socket(SocketAddr::new(bind_ip, port), false) else { continue };
-            let recv = compio::net::UdpSocket::from_std(sock.try_clone().ok()?).ok()?;
+            let recv = tokio::net::UdpSocket::from_std(sock.try_clone().ok()?).ok()?;
             let sock = Rc::new(sock);
             let turn = self.clone();
-            let task = compio::runtime::spawn(async move {
-                let mut buf = Vec::with_capacity(MAX_FRAME);
+            let task = tokio::task::spawn_local(async move {
+                let mut buf = vec![0; MAX_FRAME];
                 let mut out = Vec::with_capacity(MAX_FRAME + 64);
                 loop {
-                    let BufResult(res, b) = recv.recv_from(buf).await;
-                    buf = b;
+                    let res = recv.recv_from(&mut buf).await;
                     if let Ok((n, peer)) = res {
                         let client = turn.server.borrow().on_peer(id, peer, &buf[..n], Instant::now(), &mut out);
                         if let Some(c) = client {
                             turn.send_client(c, &out);
                         }
                     }
-                    buf.clear();
                 }
             });
             self.relays.borrow_mut().insert(id, Relay { sock, _task: task });
@@ -229,21 +229,19 @@ impl TurnShard {
         None
     }
 
-    async fn serve_udp(self: Rc<Self>, sock: compio::net::UdpSocket, local: SocketAddr) {
-        let mut buf = Vec::with_capacity(MAX_FRAME);
+    async fn serve_udp(self: Rc<Self>, sock: tokio::net::UdpSocket, local: SocketAddr) {
+        let mut buf = vec![0; MAX_FRAME];
         loop {
-            let BufResult(res, b) = sock.recv_from(buf).await;
-            buf = b;
+            let res = sock.recv_from(&mut buf).await;
             if let Ok((n, remote)) = res {
                 let client = Client { transport: Transport::Udp, local, remote };
                 let action = self.server.borrow_mut().on_client(client, &buf[..n], Instant::now());
                 self.act(client, action);
             }
-            buf.clear();
         }
     }
 
-    async fn serve_stream(self: Rc<Self>, stream: compio::net::TcpStream, remote: SocketAddr) {
+    async fn serve_stream(self: Rc<Self>, stream: tokio::net::TcpStream, remote: SocketAddr) {
         let Ok(local) = stream.local_addr() else { return };
         let _ = stream.set_nodelay(true);
         // TLS is driven sans-IO so reading and writing stay independent
@@ -266,11 +264,12 @@ impl TurnShard {
         // growing this queue without limit
         let queue: LocalQueue<Vec<u8>> = LocalQueue::media(crabkit_rtc::queue::MEDIA_QUEUE_MAX_BYTES);
         self.streams.borrow_mut().insert(id, queue.clone());
+        let (mut reader, mut write) = stream.into_split();
         let writer = {
             let queue = queue.clone();
-            let stream = stream.clone();
+
             let tls = tls.clone();
-            compio::runtime::spawn(async move {
+            tokio::task::spawn_local(async move {
                 let mut batch = Vec::new();
                 let mut out = Vec::with_capacity(16 * 1024);
                 while queue.drain_into(&mut batch).await {
@@ -294,8 +293,7 @@ impl TurnShard {
                     if out.is_empty() {
                         continue;
                     }
-                    let BufResult(res, b) = (&stream).write_all(std::mem::take(&mut out)).await;
-                    out = b;
+                    let res = write.write_all(&out).await;
                     if res.is_err() {
                         return;
                     }
@@ -333,10 +331,7 @@ impl TurnShard {
             // the TLS handshake and first Allocate must come quickly; after
             // that, clients refresh allocations at least every 10 minutes
             let idle = if seen_frame { STREAM_IDLE } else { STREAM_FIRST_FRAME };
-            let Ok(BufResult(res, b)) = compio::time::timeout(idle, (&stream).read(std::mem::take(&mut raw))).await else {
-                break;
-            };
-            raw = b;
+            let Ok(res) = tokio::time::timeout(idle, reader.read_buf(&mut raw)).await else { break };
             match res {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
@@ -444,7 +439,14 @@ pub fn plan(
     } else {
         (t.relay_range_start, t.relay_range_end)
     };
-    tracing::info!(udp = t.udp_port, tls = t.tls_port, ?relay_range, ?local_ips, ?media_ports, "starting embedded TURN");
+    tracing::info!(
+        udp = t.udp_port,
+        tls = t.tls_port,
+        ?relay_range,
+        ?local_ips,
+        ?media_ports,
+        "starting embedded TURN"
+    );
     Ok(Some(TurnShared {
         server: crabkit_turn::Config {
             realm: crabkit_turn::REALM.into(),
@@ -456,8 +458,16 @@ pub fn plan(
         udp_urls,
         tls_url,
         tls,
-        udp_binds: if t.udp_port > 0 { binds.iter().map(|ip| SocketAddr::new(*ip, t.udp_port)).collect() } else { Vec::new() },
-        tls_binds: if t.tls_port > 0 { binds.iter().map(|ip| SocketAddr::new(*ip, t.tls_port)).collect() } else { Vec::new() },
+        udp_binds: if t.udp_port > 0 {
+            binds.iter().map(|ip| SocketAddr::new(*ip, t.udp_port)).collect()
+        } else {
+            Vec::new()
+        },
+        tls_binds: if t.tls_port > 0 {
+            binds.iter().map(|ip| SocketAddr::new(*ip, t.tls_port)).collect()
+        } else {
+            Vec::new()
+        },
         relay_bind: binds[0],
         relay_advertised: advertised.iter().copied().find(IpAddr::is_ipv4),
         relay_advertised_v6: advertised.iter().copied().find(IpAddr::is_ipv6),

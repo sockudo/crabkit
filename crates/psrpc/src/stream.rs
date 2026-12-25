@@ -56,6 +56,7 @@ pub(crate) struct StreamState {
     inbound: RefCell<Option<MTx<List<Bytes>>>>,
     rx: AsyncRx<List<Bytes>>,
     acks: RefCell<FxHashMap<String, crossfire::oneshot::TxOneshot<()>>>,
+    pending_acks: RefCell<tokio::task::JoinSet<()>>,
     closed: Cell<bool>,
     err: RefCell<Option<Error>>,
 }
@@ -82,6 +83,7 @@ impl Stream {
             inbound: RefCell::new(Some(tx)),
             rx,
             acks: Default::default(),
+            pending_acks: Default::default(),
             closed: Cell::new(false),
             err: RefCell::new(None),
         });
@@ -132,7 +134,7 @@ impl Stream {
             return Err(Error::new(Code::Internal, e.msg));
         }
         let ack = rx.recv_async().fuse();
-        let t = compio::time::sleep(timeout).fuse();
+        let t = tokio::time::sleep(timeout).fuse();
         futures_util::pin_mut!(ack, t);
         let res = futures_util::select_biased! {
             a = ack => match a {
@@ -151,6 +153,10 @@ impl Stream {
         if !self.mark_closed(cause.clone()) {
             return;
         }
+        // The handler can finish in the same scheduler turn as recv().
+        // Publish the last ACK before close or the peer loses its send result.
+        let mut acks = self.st.pending_acks.take();
+        while acks.join_next().await.is_some() {}
         let now = crate::unix_nanos();
         let is = internal::Stream {
             stream_id: self.st.id.clone(),
@@ -202,10 +208,12 @@ fn on_stream(inner: &Rc<Inner>, st: Rc<StreamState>, is: internal::Stream) {
                 body: Some(Body::Ack(StreamAck {})),
             };
             let bus = Bus { inner: inner.clone() };
-            compio::runtime::spawn(async move {
+            let mut acks = st.pending_acks.borrow_mut();
+            while acks.try_join_next().is_some() {}
+            let st = st.clone();
+            acks.spawn_local(async move {
                 let _ = bus.publish(&st.send_ch, &st.local, &ack).await;
-            })
-            .detach();
+            });
         }
         Some(Body::Close(c)) => {
             mark_closed(inner, &st, Error::new(Code::parse(&c.code), c.error));
@@ -231,7 +239,7 @@ pub(crate) fn on_server_message(inner: &Rc<Inner>, served: Rc<ServedStream>, pay
     let Some(is) = decode_live(inner, payload) else { return };
     if let Some(Body::Open(open)) = &is.body {
         let open = open.clone();
-        compio::runtime::spawn(serve_open(inner.clone(), served, is, open)).detach();
+        tokio::task::spawn_local(serve_open(inner.clone(), served, is, open));
         return;
     }
     let st = inner.streams.borrow().get(&is.stream_id).cloned();
@@ -259,7 +267,7 @@ async fn serve_open(inner: Rc<Inner>, s: Rc<ServedStream>, is: internal::Stream,
             return;
         }
         let wait = rx.recv_async().fuse();
-        let t = compio::time::sleep(deadline.saturating_duration_since(Instant::now())).fuse();
+        let t = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).fuse();
         futures_util::pin_mut!(wait, t);
         let granted = futures_util::select_biased! {
             g = wait => g.ok(),
@@ -384,7 +392,7 @@ impl Bus {
             }
         }
         let ack = ack_rx.recv_async().fuse();
-        let t = compio::time::sleep(deadline.saturating_duration_since(Instant::now())).fuse();
+        let t = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).fuse();
         futures_util::pin_mut!(ack, t);
         let res = futures_util::select_biased! {
             a = ack => a.map_err(|_| stream.err().unwrap_or_else(stream_closed)),

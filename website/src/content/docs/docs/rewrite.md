@@ -28,20 +28,20 @@ livekit-server here, it is a bug.
 | | livekit-server | crabkit |
 |---|---|---|
 | Language | Go, garbage collected | Rust, no garbage collector |
-| Concurrency | Goroutines over shared memory, with locks | Thread-per-core: one pinned [compio](https://github.com/compio-rs/compio) runtime per core, nothing shared on the media path |
-| Network I/O | Go netpoller (epoll) | io_uring receive; `sendmmsg` transmit, one syscall per 64 packets |
+| Concurrency | Goroutines over shared memory, with locks | Thread-per-core: one pinned [Tokio](https://tokio.rs/) runtime per core, nothing shared on the media path |
+| Network I/O | Go netpoller (epoll) | Tokio receive, `sendmmsg` transmit, one syscall per 64 packets |
 | WebRTC | [pion](https://github.com/pion/webrtc) | [str0m](https://github.com/algesten/str0m), a sans-IO WebRTC stack |
 | Fan-out | Per-subscriber writes | A packet crosses to each other core once as an `Arc`; each core encrypts for its own subscribers |
 | Media ports | One UDP port, muxed | One UDP port (and ICE-TCP port) per core |
 | WebSocket | gorilla/websocket | [sockudo-ws](https://github.com/sockudo/sockudo-ws) |
-| Redis | go-redis | Own pipelined client on io_uring: RESP3, Cluster, Sentinel, sharded pub/sub |
+| Redis | go-redis | redis-rs with TLS, Cluster, Sentinel, sharded pub/sub |
 | Cross-node forwarding | psrpc over Redis | Direct node-to-node HTTP and layer-4 WebSocket splicing, falling back to psrpc |
 
 ### Thread-per-core
 
-Each core runs one pinned runtime with its own HTTP listener (`SO_REUSEPORT`),
-its own UDP port and the rooms hashed to it. A WebSocket that lands on the wrong
-core is handed over by file descriptor duplication. Cores talk over a lock-free
+Each core runs one pinned media runtime with a UDP port and the rooms
+hashed to it. The Axum control pool routes WebSockets to the owning
+core before the HTTP upgrade completes. Cores talk over a lock-free
 mesh of channels, but the media path itself never takes a lock.
 
 ### Sans-IO WebRTC
@@ -82,8 +82,7 @@ livekit-server nodes.
 
 ## Trade-offs
 
-- **Linux only.** io_uring is the I/O layer, so there is no macOS or Windows
-  build. Use a Linux VM or container for local development on those systems.
+- **Linux only.** The media engine uses Linux timerfd and sendmmsg. Use a Linux VM or container for local development on those systems.
 - **Per-core ports.** You open a port range as wide as your core count instead of
   one port.
 - **Young.** livekit-server has years of production use; crabkit is at 0.1. The

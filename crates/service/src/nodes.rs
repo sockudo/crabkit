@@ -108,7 +108,7 @@ impl ShardState {
         let ks = self.svc.keyspace;
         let tx = self.nodes.store.get_or_init(|| {
             let (tx, rx) = crossfire::mpsc::unbounded_async::<StoreOp>();
-            compio::runtime::spawn(async move {
+            tokio::task::spawn_local(async move {
                 while let Ok(op) = rx.recv().await {
                     let res = match op {
                         StoreOp::Upsert(room, info) => {
@@ -124,8 +124,7 @@ impl ShardState {
                         tracing::debug!("participant store: {e}");
                     }
                 }
-            })
-            .detach();
+            });
             tx
         });
         let _ = tx.send(op);
@@ -215,7 +214,7 @@ fn register_all(st: &Rc<ShardState>, key: String, handlers: Vec<(Method, Handler
         return;
     }
     let st = st.clone();
-    compio::runtime::spawn(async move {
+    tokio::task::spawn_local(async move {
         for (m, h) in handlers {
             if let Err(e) = bus.register(m.clone(), None, h).await {
                 tracing::warn!(service = m.service, method = m.method, "psrpc register: {e}");
@@ -227,8 +226,7 @@ fn register_all(st: &Rc<ShardState>, key: String, handlers: Vec<(Method, Handler
                 bus.unregister(&m);
             }
         }
-    })
-    .detach();
+    });
 }
 
 fn unserve(st: &Rc<ShardState>, key: &str) {
@@ -562,7 +560,7 @@ async fn whip_create(st: Rc<ShardState>, req: rpc::WhipCreateRequest) -> Result<
             if st.exec(shard, move |e, _| e.tracks_published(&r, &w)).await.unwrap_or(false) {
                 break;
             }
-            compio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
     let offer = req.offer_sdp;
@@ -573,7 +571,7 @@ async fn whip_create(st: Rc<ShardState>, req: rpc::WhipCreateRequest) -> Result<
         .map_err(crate::whip::whip_psrpc_err)?;
     if req.from_ingress {
         let (st, sid) = (st.clone(), created.participant_sid.clone());
-        compio::runtime::spawn(crate::whip::notify_ingress(st, room, identity, sid)).detach();
+        tokio::task::spawn_local(crate::whip::notify_ingress(st, room, identity, sid));
     }
     Ok(rpc::WhipCreateResponse {
         answer_sdp: created.answer,

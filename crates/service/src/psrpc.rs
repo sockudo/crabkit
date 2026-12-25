@@ -30,15 +30,14 @@ impl ShardState {
         let (tx, rx) = crossfire::oneshot::oneshot::<Result<R, Error>>();
         self.post(ShardId(0), move |st| {
             let st = st.clone();
-            compio::runtime::spawn(async move {
+            tokio::task::spawn_local(async move {
                 let bus = st.bus.borrow().clone();
                 let r = match bus {
                     Some(bus) => f(st, bus).await,
                     None => Err(crabkit_io::not_connected("psrpc")),
                 };
                 tx.send(r);
-            })
-            .detach();
+            });
         });
         rx.recv_async().await.map_err(|_| Error::new(Code::Unavailable, "shard unavailable"))?
     }
@@ -72,7 +71,7 @@ pub async fn start(st: &Rc<ShardState>) {
         Ok(()) => tracing::info!("psrpc: serving IOInfo"),
         Err(e) => tracing::error!("psrpc: IOInfo registration failed: {e}"),
     }
-    compio::runtime::spawn(crabkit_io::server::housekeeping(io)).detach();
+    tokio::task::spawn_local(crabkit_io::server::housekeeping(io));
     crate::agents::cluster::start(st).await;
     crate::nodes::start(st).await;
 }
@@ -109,7 +108,7 @@ pub async fn create_room_with_egress(st: &Rc<ShardState>, mut req: pb::CreateRoo
             room_id: room.sid.clone(),
             ..Default::default()
         };
-        match compio::time::timeout(st.svc.config.psrpc.timeout, start_egress(st, req)).await {
+        match tokio::time::timeout(st.svc.config.psrpc.timeout, start_egress(st, req)).await {
             Ok(r) => {
                 r?;
             }
@@ -205,7 +204,7 @@ pub async fn handler_rpc(
 /// are reported as `egress_ended` with `EGRESS_FAILED`, as in LiveKit.
 pub fn launch_auto_egress(st: &Rc<ShardState>, req: rpc::StartEgressRequest) {
     let st = st.clone();
-    compio::runtime::spawn(async move {
+    tokio::task::spawn_local(async move {
         let failed_info = |e: &Error| {
             use rpc::start_egress_request::Request as R;
             let request = match &req.request {
@@ -245,6 +244,5 @@ pub fn launch_auto_egress(st: &Rc<ShardState>, req: rpc::StartEgressRequest) {
                 st.webhooks.notify(ev);
             }
         }
-    })
-    .detach();
+    });
 }

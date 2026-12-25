@@ -1,6 +1,6 @@
 //! Protocol-independent reply values (RESP2 and RESP3).
 
-use redis_protocol::resp3::types::OwnedFrame as F3;
+use redis::Value as Redis;
 
 /// A Redis reply, whichever protocol version produced it.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +38,9 @@ impl Value {
     /// Key/value pairs from a RESP3 map or a flat RESP2 array.
     pub fn into_pairs(self) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
         match self {
-            Value::Map(m) => Some(m.into_iter().filter_map(|(k, v)| Some((k.into_bytes()?, v.into_bytes()?))).collect()),
+            Value::Map(m) => {
+                Some(m.into_iter().filter_map(|(k, v)| Some((k.into_bytes()?, v.into_bytes()?))).collect())
+            }
             Value::Array(items) => {
                 let mut out = Vec::with_capacity(items.len() / 2);
                 let mut it = items.into_iter();
@@ -52,27 +54,20 @@ impl Value {
     }
 }
 
-/// Whether a frame is an out-of-band RESP3 push (never a command reply).
-pub(crate) fn is_push(f: &F3) -> bool {
-    matches!(f, F3::Push { .. })
-}
-
-impl From<F3> for Value {
-    fn from(f: F3) -> Self {
-        match f {
-            F3::BlobString { data, .. } | F3::SimpleString { data, .. } | F3::BigNumber { data, .. } => Value::Bytes(data),
-            F3::VerbatimString { data, .. } => Value::Bytes(data),
-            F3::ChunkedString(data) => Value::Bytes(data),
-            F3::BlobError { data, .. } => Value::Error(String::from_utf8_lossy(&data).into_owned()),
-            F3::SimpleError { data, .. } => Value::Error(data),
-            F3::Boolean { data, .. } => Value::Bool(data),
-            F3::Null => Value::Nil,
-            F3::Number { data, .. } => Value::Int(data),
-            F3::Double { data, .. } => Value::Double(data),
-            F3::Array { data, .. } | F3::Push { data, .. } => Value::Array(data.into_iter().map(Value::from).collect()),
-            F3::Set { data, .. } => Value::Array(data.into_iter().map(Value::from).collect()),
-            F3::Map { data, .. } => Value::Map(data.into_iter().map(|(k, v)| (k.into(), v.into())).collect()),
-            F3::Hello { .. } => Value::Nil,
+impl From<Redis> for Value {
+    fn from(value: Redis) -> Self {
+        match value {
+            Redis::Nil => Self::Nil,
+            Redis::Int(i) => Self::Int(i),
+            Redis::Double(d) => Self::Double(d),
+            Redis::Boolean(b) => Self::Bool(b),
+            Redis::BulkString(b) => Self::Bytes(b),
+            Redis::Okay => Self::Bytes(b"OK".to_vec()),
+            Redis::SimpleString(s) | Redis::VerbatimString { text: s, .. } => Self::Bytes(s.into_bytes()),
+            Redis::Set(items) | Redis::Array(items) => Self::Array(items.into_iter().map(Self::from).collect()),
+            Redis::Map(items) => Self::Map(items.into_iter().map(|(k, v)| (k.into(), v.into())).collect()),
+            Redis::Attribute { data, .. } => Self::from(*data),
+            other => Self::Error(format!("unexpected Redis response: {other:?}")),
         }
     }
 }

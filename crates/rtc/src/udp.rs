@@ -1,6 +1,6 @@
 //! Shard-local UDP media socket.
 //!
-//! Receive runs on io_uring through compio. Transmit is synchronous and
+//! Receive runs on Tokio. Transmit is synchronous and
 //! batched: everything str0m produced while processing one input burst is
 //! flushed with a single `sendmmsg(2)` on the non-blocking socket — the
 //! cheapest way to emit many small datagrams (no per-packet SQE/CQE, no

@@ -101,9 +101,12 @@ enum Up {
 }
 
 pub(crate) fn join_params(st: &ShardState, ss: &pb::StartSession) -> Result<JoinParams, Error> {
-    let grants: crabkit_auth::ClaimGrants =
-        sonic_rs::from_str(&ss.grants_json).map_err(|e| Error::new(Code::MalformedRequest, format!("failed to read participant from session: {e}")))?;
-    let cr = ss.create_room.clone().unwrap_or_else(|| pb::CreateRoomRequest { name: ss.room_name.clone(), ..Default::default() });
+    let grants: crabkit_auth::ClaimGrants = sonic_rs::from_str(&ss.grants_json)
+        .map_err(|e| Error::new(Code::MalformedRequest, format!("failed to read participant from session: {e}")))?;
+    let cr = ss
+        .create_room
+        .clone()
+        .unwrap_or_else(|| pb::CreateRoomRequest { name: ss.room_name.clone(), ..Default::default() });
     let room_config = pb::RoomConfiguration {
         name: ss.room_name.clone(),
         empty_timeout: cr.empty_timeout,
@@ -141,12 +144,13 @@ pub(crate) fn join_params(st: &ShardState, ss: &pb::StartSession) -> Result<Join
 /// One relayed participant session (core 0 owns the stream).
 async fn serve_session(st: Rc<ShardState>, stream: Stream) -> Result<(), Error> {
     let retry = Retry::of(&st);
-    let first = match compio::time::timeout(retry.retry_timeout, stream.recv()).await {
+    let first = match tokio::time::timeout(retry.retry_timeout, stream.recv()).await {
         Ok(Some(b)) => b,
         Ok(None) => return Ok(()),
         Err(_) => return Err(Error::new(Code::Unknown, "timeout waiting for start session")),
     };
-    let req = rpc::RelaySignalRequest::decode(first.as_ref()).map_err(|e| Error::new(Code::MalformedRequest, e.to_string()))?;
+    let req = rpc::RelaySignalRequest::decode(first.as_ref())
+        .map_err(|e| Error::new(Code::MalformedRequest, e.to_string()))?;
     let ss = req.start_session.ok_or_else(|| Error::new(Code::Unknown, "expected start session message"))?;
     let mut params = join_params(&st, &ss)?;
     let (room, identity) = (params.room.clone(), params.grants.identity.clone());
@@ -158,7 +162,7 @@ async fn serve_session(st: Rc<ShardState>, stream: Stream) -> Result<(), Error> 
     let (joined_tx, joined_rx) = crossfire::oneshot::oneshot::<Result<(), String>>();
     let signer = (ss.api_key.clone(), ss.token_expires_at);
     st.post(st.shard_for(&room), move |rs| {
-        compio::runtime::spawn(run_participant(rs.clone(), params, signer, up_rx, down_tx, joined_tx)).detach();
+        tokio::task::spawn_local(run_participant(rs.clone(), params, signer, up_rx, down_tx, joined_tx));
     });
     match joined_rx.recv_async().await {
         Ok(Ok(())) => {}
@@ -263,7 +267,7 @@ async fn run_participant(
     };
     joined_tx.send(Ok(()));
     let queue = joined.signal.clone();
-    let writer = compio::runtime::spawn(async move {
+    let writer = tokio::task::spawn_local(async move {
         let mut batch = Vec::with_capacity(16);
         let mut hold_answer = offer_in_join;
         // the relay hands owned messages to another thread: shared broadcasts
@@ -280,7 +284,7 @@ async fn run_participant(
                 if down.send(owned(&mut batch)).is_err() {
                     return;
                 }
-                compio::time::sleep(crate::rtc::JOIN_OFFER_ANSWER_DELAY).await;
+                tokio::time::sleep(crate::rtc::JOIN_OFFER_ANSWER_DELAY).await;
                 std::mem::swap(&mut batch, &mut rest);
             }
             if down.send(owned(&mut batch)).is_err() {
@@ -292,11 +296,11 @@ async fn run_participant(
         let st = st.clone();
         let identity = identity.clone();
         let (queue, pid) = (joined.signal.clone(), joined.pid);
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             loop {
                 let Some(room) = st.shard.engine.borrow().participant_room(pid) else { return };
                 crate::rtc::refresh_token(&st, &room, &identity, Some((&signer.0, signer.1)));
-                compio::time::sleep(crate::rtc::REFRESH_INTERVAL).await;
+                tokio::time::sleep(crate::rtc::REFRESH_INTERVAL).await;
                 if queue.is_closed() {
                     return;
                 }
@@ -320,7 +324,7 @@ async fn run_participant(
     st.pump_events();
     joined.signal.close();
     let _ = writer.await;
-    drop(refresher);
+    refresher.abort();
 }
 
 // ================================================================ signal node
@@ -363,7 +367,9 @@ pub(crate) fn start_session(params: &JoinParams, v: &Verified, req: &Request) ->
         reconnect: params.reconnect,
         reconnect_reason: params.reconnect_reason,
         auto_subscribe: params.auto_subscribe,
-        auto_subscribe_data_track: req.query_param("auto_subscribe_data_track").map(|_| params.auto_subscribe_data_track),
+        auto_subscribe_data_track: req
+            .query_param("auto_subscribe_data_track")
+            .map(|_| params.auto_subscribe_data_track),
         client: Some(params.client.clone()),
         grants_json: sonic_rs::to_string(&grants).unwrap_or_default(),
         api_key: v.api_key.clone(),
@@ -402,7 +408,7 @@ async fn connect(
     let mut reader = SeqReader::default();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let raw = match compio::time::timeout(left, stream.recv()).await {
+        let raw = match tokio::time::timeout(left, stream.recv()).await {
             Ok(Some(raw)) => raw,
             Ok(None) => return Err(Error::new(Code::Unknown, "connection closed by media")),
             Err(_) => {
@@ -410,7 +416,8 @@ async fn connect(
                 return Err(Error::new(Code::Unknown, "timed out while waiting for signal response"));
             }
         };
-        let msg = rpc::RelaySignalResponse::decode(raw.as_ref()).map_err(|e| Error::new(Code::MalformedRequest, e.to_string()))?;
+        let msg = rpc::RelaySignalResponse::decode(raw.as_ref())
+            .map_err(|e| Error::new(Code::MalformedRequest, e.to_string()))?;
         let close = msg.close;
         let res = reader.read(msg.seq, msg.responses)?;
         if !res.is_empty() {
@@ -441,29 +448,20 @@ fn http_status(e: &Error) -> u16 {
 }
 
 /// A `/rtc` WebSocket for a room on livekit node `node` (core 0).
-pub async fn relay_ws(
-    st: Rc<ShardState>,
-    stream: compio::net::TcpStream,
-    leftover: Vec<u8>,
-    req: Request,
-    v: Verified,
-    remote: SocketAddr,
-    node: String,
-) {
-    let mut conn = Conn::with_buffered(stream, leftover);
+pub async fn relay_ws(st: Rc<ShardState>, mut conn: Conn, req: Request, v: Verified, remote: SocketAddr, node: String) {
     let params = match crate::rtc::validate(&st, &req, &v, remote) {
         Ok(p) => p,
         Err(r) => {
-            let _ = conn.write_response(&r, false).await;
+            conn.respond(r);
             return;
         }
     };
     let Some(bus) = st.bus.borrow().clone() else {
-        let _ = conn.write_response(&Response::text(503, "psrpc unavailable"), false).await;
+        conn.respond(Response::text(503, "psrpc unavailable"));
         return;
     };
     let Some(handshake) = ws::handshake_response(&req) else {
-        let _ = conn.write_response(&Response::text(400, "bad websocket handshake"), false).await;
+        conn.respond(Response::text(400, "bad websocket handshake"));
         return;
     };
     let ss = start_session(&params, &v, &req);
@@ -482,22 +480,21 @@ pub async fn relay_ws(
         }
     }
     let Some((stream, mut reader, initial, closed)) = opened else {
-        let _ = conn.write_response(&Response::text(http_status(&last), last.msg.clone()), false).await;
+        conn.respond(Response::text(http_status(&last), last.msg.clone()));
         return;
     };
-    if conn.write_raw(handshake).await.is_err() {
+    let Ok((sock, buffered)) = conn.upgrade(handshake).await else {
         stream.close(None).await;
         return;
-    }
+    };
     let limit = st.svc.config.limit.signal_message_size_limit.max(64 * 1024);
-    let (sock, buffered) = conn.into_parts();
     let (mut ws_reader, mut ws_writer) = ws::into_split(sock, buffered, limit);
     let json_mode = Rc::new(Cell::new(false));
 
     // everything for the client goes through one writer
     let (out_tx, out_rx) = crossfire::mpsc::unbounded_async::<pb::SignalResponse>();
     let json = json_mode.clone();
-    let writer = compio::runtime::spawn(async move {
+    let writer = tokio::task::spawn_local(async move {
         while let Ok(msg) = out_rx.recv().await {
             let res = if json.get() {
                 match crabkit_protojson::to_vec(&msg, Style::Compact) {
@@ -621,10 +618,10 @@ pub async fn relay_ws(
     match futures_util::future::select(down, up_done).await {
         futures_util::future::Either::Left(((), up)) => {
             // let the client side finish once the socket closes
-            let _ = compio::time::timeout(Duration::from_secs(1), up).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), up).await;
         }
         futures_util::future::Either::Right(((), down)) => {
-            let _ = compio::time::timeout(Duration::from_secs(1), down).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), down).await;
         }
     }
     stream.close(None).await;

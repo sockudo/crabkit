@@ -3,7 +3,6 @@
 //! `Content-Type: application/webhook+json`, and a bare-JWT `Authorization`
 //! header whose `sha256` claim is the base64 SHA-256 of the body.
 
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -98,7 +97,7 @@ pub fn channel() -> (Notifier, Queue) {
     (Notifier { tx, queued: queued.clone() }, Queue(rx, queued))
 }
 
-/// Deliver queued events (in order per URL). Run on a compio runtime.
+/// Deliver queued events (in order per URL). Run on the control runtime.
 pub async fn run_worker(cfg: WebhookConfig, queue: Queue) {
     worker(cfg, queue.0, queue.1).await
 }
@@ -123,14 +122,14 @@ pub fn install_crypto_provider() {
 
 /// One signed event for one URL.
 struct Signed {
-    body: Rc<Vec<u8>>,
-    token: Rc<String>,
-    event: Rc<String>,
+    body: Arc<Vec<u8>>,
+    token: Arc<String>,
+    event: Arc<String>,
 }
 
 async fn worker(cfg: WebhookConfig, rx: AsyncRx<List<Queued>>, queued: Arc<AtomicUsize>) {
     install_crypto_provider();
-    let mut client: Option<Rc<cyper::Client>> = None;
+    let mut client: Option<Arc<reqwest::Client>> = None;
     // per-URL delivery tasks, started with the client
     let mut lanes: Vec<(String, crossfire::AsyncTx<crossfire::spsc::Array<Signed>>)> = Vec::new();
     while let Ok(Queued { ev, extra }) = rx.recv().await {
@@ -139,12 +138,12 @@ async fn worker(cfg: WebhookConfig, rx: AsyncRx<List<Queued>>, queued: Arc<Atomi
             continue;
         }
         if client.is_none() {
-            match cyper::Client::builder().build() {
+            match reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build() {
                 Ok(c) => {
-                    let c = Rc::new(c);
+                    let c = Arc::new(c);
                     for url in &cfg.urls {
                         let (tx, rx) = crossfire::spsc::bounded_async::<Signed>(PER_URL_QUEUE);
-                        compio::runtime::spawn(lane(c.clone(), url.clone(), rx)).detach();
+                        tokio::spawn(lane(c.clone(), url.clone(), rx));
                         lanes.push((url.clone(), tx));
                     }
                     client = Some(c);
@@ -159,7 +158,7 @@ async fn worker(cfg: WebhookConfig, rx: AsyncRx<List<Queued>>, queued: Arc<Atomi
         if !cfg.urls.is_empty()
             && let Some((body, token)) = sign(&cfg, &ev)
         {
-            let (body, token, event) = (Rc::new(body), Rc::new(token), Rc::new(ev.event.clone()));
+            let (body, token, event) = (Arc::new(body), Arc::new(token), Arc::new(ev.event.clone()));
             for (url, tx) in &lanes {
                 let s = Signed { body: body.clone(), token: token.clone(), event: event.clone() };
                 if tx.try_send(s).is_err() && DROPPED.fetch_add(1, Ordering::Relaxed).is_multiple_of(100) {
@@ -171,22 +170,22 @@ async fn worker(cfg: WebhookConfig, rx: AsyncRx<List<Queued>>, queued: Arc<Atomi
             let c = WebhookConfig { urls: Vec::new(), api_key: x.api_key.clone(), api_secret: x.api_secret.clone() };
             if let Some((body, token)) = sign(&c, &ev) {
                 let (client, url, event) = (client.clone(), x.url.clone(), ev.event.clone());
-                compio::runtime::spawn(async move { deliver(&client, &url, &body, &token, &event).await }).detach();
+                tokio::spawn(async move { deliver(&client, &url, &body, &token, &event).await });
             }
         }
     }
 }
 
 /// Deliver one URL's events in order.
-async fn lane(client: Rc<cyper::Client>, url: String, rx: crossfire::AsyncRx<crossfire::spsc::Array<Signed>>) {
+async fn lane(client: Arc<reqwest::Client>, url: String, rx: crossfire::AsyncRx<crossfire::spsc::Array<Signed>>) {
     while let Ok(s) = rx.recv().await {
         deliver(&client, &url, &s.body, &s.token, &s.event).await;
     }
 }
 
-async fn deliver(client: &cyper::Client, url: &str, body: &[u8], token: &str, event: &str) {
+async fn deliver(client: &reqwest::Client, url: &str, body: &[u8], token: &str, event: &str) {
     for attempt in 0..ATTEMPTS {
-        let res = match compio::time::timeout(REQUEST_TIMEOUT, post(client, url, body, token)).await {
+        let res = match tokio::time::timeout(REQUEST_TIMEOUT, post(client, url, body, token)).await {
             Ok(r) => r,
             Err(_) => Err("timed out".into()),
         };
@@ -195,7 +194,7 @@ async fn deliver(client: &cyper::Client, url: &str, body: &[u8], token: &str, ev
             Err(e) => {
                 tracing::warn!(url, event, attempt, "webhook failed: {e}");
                 if attempt + 1 < ATTEMPTS {
-                    compio::time::sleep(Duration::from_millis(250 << attempt)).await;
+                    tokio::time::sleep(Duration::from_millis(250 << attempt)).await;
                 }
             }
         }
@@ -203,16 +202,12 @@ async fn deliver(client: &cyper::Client, url: &str, body: &[u8], token: &str, ev
     FAILED.fetch_add(1, Ordering::Relaxed);
 }
 
-async fn post(client: &cyper::Client, url: &str, body: &[u8], token: &str) -> Result<(), String> {
+async fn post(client: &reqwest::Client, url: &str, body: &[u8], token: &str) -> Result<(), String> {
     let resp = client
-        .request(http::Method::POST, url)
-        .map_err(|e| e.to_string())?
+        .post(url)
         .header("content-type", CONTENT_TYPE)
-        .map_err(|e| e.to_string())?
         .header("authorization", token)
-        .map_err(|e| e.to_string())?
         .header("user-agent", "LiveKit")
-        .map_err(|e| e.to_string())?
         .body(body.to_vec())
         .send()
         .await

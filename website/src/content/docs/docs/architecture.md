@@ -4,26 +4,27 @@ description: Shards, the cross-core mesh, multi-core fan-out, UDP handling and t
 ---
 
 ```text
-            SO_REUSEPORT :7880                      per-shard UDP port (7882 + n)
-                  │                                              │
-   ┌──────────────┼──────────────┐                ┌──────────────┼──────────────┐
-   │ shard 0 (core 0)            │   crossfire    │ shard 1 (core 1)            │
-   │  HTTP/WS (sockudo-ws)       │◄──── mesh ────►│  HTTP/WS                    │
-   │  Twirp RoomService          │  (control +    │  ...                        │
-   │  Engine:                    │   Arc packets) │  Engine:                    │
-   │   rooms hashed to shard 0   │                │   rooms hashed to shard 1   │
-   │   publisher PCs (str0m)     │                │   subscriber sessions of    │
-   │   subscriber sessions       │                │   large rooms on any shard  │
-   └─────────────────────────────┘                └─────────────────────────────┘
+  HTTP :7880 ──► Axum / Hyper       redis-rs       reqwest
+                  └───────── Tokio control pool ─────┘
+                                │
+                  ┌─────────────┴─────────────┐
+                  ▼                           ▼
+             Media shard 0               Media shard 1
+             Tokio LocalSet ◄─── mesh ──► Tokio LocalSet
+             rooms, sessions              rooms, sessions
+                  ▲                           ▲
+                  │                           │
+              UDP :7882                   UDP :7883
 ```
 
 ## Shards
 
-Each core runs one pinned compio runtime on io_uring, called a shard. A room lives
-on the shard chosen by `hash(room) % shards`. Every shard accepts HTTP and
-WebSocket connections on the shared port (`SO_REUSEPORT`); a WebSocket that lands
-on another shard is handed over by file descriptor duplication. Nothing on the
-media path is shared or locked.
+A shard is a single-threaded Tokio runtime with a local task set. Each shard
+accepts HTTP connections on a shared port with SO_REUSEPORT, checks its
+connection limits and transfers HTTP processing to the control pool.
+The Axum router passes the request to the shard, and the room
+owner decides whether to accept a WebSocket upgrade. It registers the
+socket with its own reactor and keeps any bytes read ahead by Hyper.
 
 `crabkit.threads` sets the shard count (0 means one per core) and
 `crabkit.pin_threads` pins each shard to its core.
@@ -48,7 +49,7 @@ and bandwidth estimates from remote sessions flow back to the room's shard.
 ## UDP
 
 Each shard owns a UDP port, so ICE candidates steer media straight to the owning
-core. Receive runs on io_uring. Transmit is batched with `sendmmsg`: a fan-out
+core. Tokio receives datagrams. Transmit is batched with `sendmmsg`: a fan-out
 burst costs one syscall per 64 packets. ICE-TCP (RFC 6544 passive candidates with
 RFC 4571 framing) uses one port per shard the same way.
 
@@ -58,10 +59,16 @@ The payload of a forwarded packet is a shared `Arc<[u8]>`. Simulcast layer
 selection rewrites sequence numbers and timestamps in a small per-subscriber
 header munger; only the per-subscriber SRTP serialization copies the payload.
 
-## Shared work on core 0
+## Control plane
 
-Agent workers and the single psrpc pub/sub connection run on core 0. Other cores
-send their requests there.
+A separate Tokio runtime uses two to four worker threads for Axum HTTP
+requests, redis-rs connections, subscriptions and webhook delivery. Room
+changes travel through the shard control queues. Shard 0 coordinates
+agent workers and dispatches psrpc calls.
+
+Each media shard registers one Linux timerfd with its Tokio reactor. This
+lets str0m schedule packets within a frame with sub-millisecond precision.
+Housekeeping and control timeouts use Tokio timers.
 
 ## Crates
 
@@ -71,12 +78,12 @@ send their requests there.
 | `crabkit-protojson` | protojson in both LiveKit dialects (prost-reflect + sonic-rs) |
 | `crabkit-auth` | access tokens and grants (aws-lc-rs, sonic-rs) |
 | `crabkit-config` | `livekit.yaml` schema and defaults (serde-saphyr) |
-| `crabkit-rt` | thread-per-core runtime and cross-shard mesh (compio, crossfire) |
-| `crabkit-http` | HTTP/1.1 server and WebSocket upgrade (httparse, sockudo-ws) |
+| `crabkit-rt` | thread-per-core runtime and cross-shard mesh (Tokio, crossfire) |
+| `crabkit-http` | HTTP/1.1 server and WebSocket upgrade (Axum, Hyper, sockudo-ws) |
 | `crabkit-sfu` | sans-IO media logic: codecs and keyframes, RTP munger, simulcast selector, audio levels |
 | `crabkit-rtc` | shard engine: rooms, participants, str0m sessions, fan-out, dynacast, data |
-| `crabkit-webhook` | webhook delivery (cyper) |
-| `crabkit-redis` | pipelined Redis client on compio: RESP3/RESP2, Cluster, Sentinel, pub/sub |
+| `crabkit-webhook` | webhook delivery (reqwest) |
+| `crabkit-redis` | redis-rs integration for TLS, Cluster, Sentinel and pub/sub |
 | `crabkit-psrpc` | LiveKit psrpc over Redis pub/sub (requests, claims/affinity, queues, multi, streams) |
 | `crabkit-io` | IOInfo service: egress/ingress/SIP state in Redis, webhooks, validation, SIP trunk matching and dispatch rules |
 | `crabkit-turn` | embedded TURN server, sans-IO: STUN/TURN codec (RFC 5769 vectors), allocations, stateless credentials |

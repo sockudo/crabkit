@@ -196,7 +196,7 @@ async fn create(st: &Rc<ShardState>, req: &Request, remote: SocketAddr) -> Respo
             if Instant::now() >= deadline {
                 return error(503, "could not subscribe to tracks");
             }
-            compio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     let mut client = crate::rtc::client_info(req, remote);
@@ -269,7 +269,7 @@ async fn create(st: &Rc<ShardState>, req: &Request, remote: SocketAddr) -> Respo
     if from_ingress {
         let st = st.clone();
         let (room, sid) = (room.clone(), created.participant_sid.clone());
-        compio::runtime::spawn(notify_ingress(st, room, identity, sid)).detach();
+        tokio::task::spawn_local(notify_ingress(st, room, identity, sid));
     }
     created_response(created)
 }
@@ -446,6 +446,6 @@ pub(crate) async fn notify_ingress(st: Rc<ShardState>, room: String, identity: S
         if closed {
             return;
         }
-        compio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
