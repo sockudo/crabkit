@@ -25,8 +25,21 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
 
+  valkey:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test Valkey with mandatory client certificates
+        run: |
+          container=$(docker create valkey/valkey:8.1.3-bookworm)
+          trap 'docker rm "$container"' EXIT
+          docker cp "$container:/usr/local/bin/valkey-server" "$RUNNER_TEMP/valkey-server"
+          PATH="$RUNNER_TEMP:$PATH" e2e/run-valkey-mtls.sh
+
   arm64:
-    # the unit tests (io_uring included) on aarch64 hardware
+    # Exercise the media reactor on aarch64 hardware.
     runs-on: ubuntu-24.04-arm
     env:
       RUSTFLAGS: "-D warnings"
