@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 
 use crabkit_config::Config;
-use crabkit_http::{Conn, Method, ReadError, Request, Response};
+use crabkit_http::{Conn, Method, Request, Response};
 use crabkit_proto as pb;
 use socket2::{Domain, Protocol, Socket, Type};
 
@@ -27,7 +27,10 @@ pub fn media_plan(cfg: &Config, shards: usize) -> io::Result<Vec<Vec<(SocketAddr
     if cfg.rtc.udp_port.is_set() && cfg.rtc.udp_port.end > cfg.rtc.udp_port.start {
         let n = usize::from(cfg.rtc.udp_port.end - cfg.rtc.udp_port.start) + 1;
         if n < shards {
-            tracing::warn!("rtc.udp_port range has {n} ports for {shards} shards; using {base}..{}", base as usize + shards - 1);
+            tracing::warn!(
+                "rtc.udp_port range has {n} ports for {shards} shards; using {base}..{}",
+                base as usize + shards - 1
+            );
         }
     }
     // advertised IPs
@@ -67,9 +70,7 @@ fn is_local_ip(ip: IpAddr) -> bool {
 /// the same port and silently take part of its connections: a socket without
 /// SO_REUSEPORT cannot bind next to one.
 ///
-/// A crabkit that just exited still holds its sockets for a moment (io_uring
-/// releases the files of in-flight operations asynchronously), so a busy
-/// port is re-checked for up to two seconds before giving up.
+/// Allow a previous process up to two seconds to finish closing its sockets.
 pub fn ensure_free(addr: SocketAddr, udp: bool) -> io::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -77,7 +78,10 @@ pub fn ensure_free(addr: SocketAddr, udp: bool) -> io::Result<()> {
             true => return Ok(()),
             false if std::time::Instant::now() >= deadline => {
                 let proto = if udp { "udp" } else { "tcp" };
-                return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("listen {proto} {addr}: bind: address already in use")));
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("listen {proto} {addr}: bind: address already in use"),
+                ));
             }
             false => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
@@ -102,7 +106,11 @@ fn port_state(addr: SocketAddr, udp: bool) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
             let mut probe = addr;
             if probe.ip().is_unspecified() {
-                probe.set_ip(if addr.is_ipv6() { IpAddr::V6(Ipv6Addr::LOCALHOST) } else { IpAddr::V4(Ipv4Addr::LOCALHOST) });
+                probe.set_ip(if addr.is_ipv6() {
+                    IpAddr::V6(Ipv6Addr::LOCALHOST)
+                } else {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                });
             }
             Ok(std::net::TcpStream::connect_timeout(&probe, std::time::Duration::from_millis(300)).is_err())
         }
@@ -217,85 +225,176 @@ fn readiness(st: &ShardState) -> Response {
     Response::text(200, "OK")
 }
 
-/// Serve HTTP/1.1 requests on one connection.
-pub async fn serve_http(st: Rc<ShardState>, stream: compio::net::TcpStream, remote: SocketAddr) {
-    let prom_port = st.svc.config.prometheus_port;
-    let is_metrics_port = prom_port != 0 && stream.local_addr().is_ok_and(|a| a.port() == prom_port);
-    let mut conn = Conn::new(stream);
-    let max_body = st.svc.config.limit.max_api_request_body_size;
-    let (idle, within) = (st.svc.config.crabkit.http_idle_timeout, st.svc.config.crabkit.http_request_timeout);
-    loop {
-        let req = match conn.read_request_timed(max_body, idle, within).await {
-            Ok(Some(r)) => r,
-            Ok(None) | Err(ReadError::Io(_)) => return,
-            Err(ReadError::Bad(code)) => {
-                let _ = conn.write_response(&Response::text(code, crabkit_http::status_text(code)), false).await;
-                return;
-            }
-        };
-        let path = req.path.strip_prefix('/').map_or(req.path.as_str(), |p| if p.starts_with('/') { p } else { &req.path });
-        let path = path.trim_end_matches('/').to_owned();
-        let keep_alive = !req.close;
-        if req.method == Method::Options {
-            let mut r = Response::new(204)
-                .header("access-control-allow-methods", "OPTIONS, HEAD, GET, POST, PATCH, DELETE")
-                .header("access-control-allow-headers", req.header("access-control-request-headers").unwrap_or("*").to_owned())
-                .header("access-control-max-age", "86400");
-            r = cors(r, &req);
-            if conn.write_response(&r, keep_alive).await.is_err() || !keep_alive {
-                return;
-            }
-            continue;
-        }
-        let resp = match path.as_str() {
-            "/rtc" | "/rtc/v1" => {
-                crate::rtc::handle(st, conn, req, remote).await;
-                return;
-            }
-            "/agent" => {
-                crate::agents::handle(st, conn, req, remote).await;
-                return;
-            }
-            crate::links::PATH if !is_metrics_port => {
-                crate::links::handle(st, conn, req, remote).await;
-                return;
-            }
-            "/rtc/validate" | "/rtc/v1/validate" => crate::rtc::validate_endpoint(&st, &req, remote).await,
-            p if !is_metrics_port && (p == crate::whip::PATH || p.starts_with("/whip/v1/")) => {
-                crate::whip::handle(&st, &req, remote).await
-            }
-            "" | "/" | "/healthz" => Response::text(200, "OK"),
-            // readiness (Kubernetes, load balancers): not while draining, nor
-            // while this node cannot reach the cluster
-            "/readyz" => readiness(&st),
-            "/metrics" if is_metrics_port => crate::metrics::render(&st).await,
-            _ if is_metrics_port => Response::text(404, "404 page not found"),
-            p if p.starts_with("/twirp/livekit.RoomService/")
-                || p.starts_with("/twirp/livekit.AgentDispatchService/")
-                || p.starts_with("/twirp/livekit.Egress/")
-                || p.starts_with("/twirp/livekit.Ingress/")
-                || p.starts_with("/twirp/livekit.SIP/") =>
-            {
-                crate::twirp::handle(&st, &req).await
-            }
-            p if p.starts_with("/twirp/") => Response::bytes(
-                404,
-                "application/json",
-                br#"{"code":"bad_route","msg":"service not found"}"#.to_vec(),
-            ),
-            _ => Response::text(404, "404 page not found"),
-        };
-        let resp = cors(resp, &req);
-        if conn.write_response(&resp, keep_alive).await.is_err() || !keep_alive {
-            return;
-        }
+/// HTTP parsing, body limits and routing run on the control pool. Only the
+/// resulting application command crosses into the single-owner shard.
+#[derive(Clone)]
+pub struct Http {
+    mesh: crabkit_rt::Mesh<crate::ShardMsg>,
+    shard: crabkit_rt::ShardId,
+    max_body: usize,
+    within: std::time::Duration,
+}
+
+#[derive(Clone)]
+struct Peer {
+    remote: SocketAddr,
+    permit: tokio::sync::mpsc::Sender<()>,
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Health,
+    Ready,
+    Metrics,
+    Rtc,
+    Agent,
+    Link,
+    Validate,
+    Whip,
+    Twirp,
+    Missing,
+}
+
+pub fn routes(st: &ShardState, metrics: bool) -> axum::Router {
+    use axum::routing::any;
+    let route = |kind| any(move |state, peer, request| dispatch(state, peer, request, kind));
+    let mut router = axum::Router::new()
+        .route("/", route(Route::Health))
+        .route("/healthz", route(Route::Health))
+        .route("/readyz", route(Route::Ready));
+    if metrics {
+        router = router.route("/metrics", route(Route::Metrics));
+    } else {
+        router = router
+            .route("/rtc", route(Route::Rtc))
+            .route("/rtc/v1", route(Route::Rtc))
+            .route("/agent", route(Route::Agent))
+            .route(crate::links::PATH, route(Route::Link))
+            .route("/rtc/validate", route(Route::Validate))
+            .route("/rtc/v1/validate", route(Route::Validate))
+            .route(crate::whip::PATH, route(Route::Whip))
+            .route("/whip/v1/{*resource}", route(Route::Whip))
+            .route("/twirp/{*method}", route(Route::Twirp));
     }
+    router.fallback(route(Route::Missing)).with_state(Http {
+        mesh: st.mesh.clone(),
+        shard: st.id,
+        max_body: st.svc.config.limit.max_api_request_body_size,
+        within: st.svc.config.crabkit.http_request_timeout,
+    })
+}
+
+async fn dispatch(
+    axum::extract::State(state): axum::extract::State<Http>,
+    axum::Extension(peer): axum::Extension<Peer>,
+    mut request: axum::extract::Request,
+    route: Route,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let upgrade = hyper::upgrade::on(&mut request);
+    let req = match Request::read(request, state.max_body, state.within).await {
+        Ok(req) => req,
+        Err(r) => return r.into_response(),
+    };
+    if req.method == Method::Options {
+        let r = Response::new(204)
+            .header("access-control-allow-methods", "OPTIONS, HEAD, GET, POST, PATCH, DELETE")
+            .header(
+                "access-control-allow-headers",
+                req.header("access-control-request-headers").unwrap_or("*").to_owned(),
+            )
+            .header("access-control-max-age", "86400");
+        return cors(r, &req).into_response();
+    }
+    match route {
+        Route::Health => return cors(Response::text(200, "OK"), &req).into_response(),
+        Route::Missing => return cors(Response::text(404, "404 page not found"), &req).into_response(),
+        _ => {}
+    }
+    let (conn, reply) = Conn::new(upgrade, peer.permit);
+    let job = crate::ShardMsg::Exec(Box::new(move |st| {
+        let st = st.clone();
+        let remote = peer.remote;
+        tokio::task::spawn_local(async move {
+            let response = match route {
+                Route::Rtc => return crate::rtc::handle(st, conn, req, remote).await,
+                Route::Agent => return crate::agents::handle(st, conn, req, remote).await,
+                Route::Link => return crate::links::handle(st, conn, req, remote).await,
+                Route::Validate => crate::rtc::validate_endpoint(&st, &req, remote).await,
+                Route::Whip => crate::whip::handle(&st, &req, remote).await,
+                Route::Ready => readiness(&st),
+                Route::Metrics => crate::metrics::render(&st).await,
+                Route::Twirp
+                    if ["RoomService", "AgentDispatchService", "Egress", "Ingress", "SIP"].iter().any(|name| {
+                        req.path
+                            .strip_prefix("/twirp/livekit.")
+                            .and_then(|s| s.split_once('/'))
+                            .is_some_and(|(service, _)| service == *name)
+                    }) =>
+                {
+                    crate::twirp::handle(&st, &req).await
+                }
+                Route::Twirp => Response::bytes(
+                    404,
+                    "application/json",
+                    br#"{"code":"bad_route","msg":"service not found"}"#.to_vec(),
+                ),
+                _ => unreachable!(),
+            };
+            conn.respond(cors(response, &req));
+        });
+    }));
+    if state.mesh.send(state.shard, job).is_err() {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    reply.await.unwrap_or_else(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
+
+pub async fn serve_http(
+    routes: axum::Router,
+    stream: std::net::TcpStream,
+    remote: SocketAddr,
+    idle: std::time::Duration,
+    within: std::time::Duration,
+) {
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use tower::Service;
+    let Ok(stream) = tokio::net::TcpStream::from_std(stream) else { return };
+    let (permit, mut closed) = tokio::sync::mpsc::channel(1);
+    let peer = Peer { remote, permit };
+    let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        req.extensions_mut().insert(peer.clone());
+        // Some LiveKit SDKs append a slash to an already slash-terminated URL.
+        let path = req.uri().path();
+        if path.len() > 1 && (path.starts_with("//") || path.ends_with('/')) {
+            let mut url = format!("/{}", path.trim_matches('/'));
+            if let Some(q) = req.uri().query() {
+                url.push('?');
+                url.push_str(q);
+            }
+            if let Ok(uri) = url.parse() {
+                *req.uri_mut() = uri;
+            }
+        }
+        routes.clone().call(req)
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .max_headers(64)
+        .max_header_size(16 * 1024)
+        .max_buf_size(16 * 1024)
+        .timer(TokioTimer::new())
+        .header_read_timeout(idle.min(within))
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await;
+    // The local accept task holds its per-IP permit until the upgraded
+    // session (possibly on a different shard) has finished.
+    closed.recv().await;
 }
 
 /// ICE-TCP (RFC 4571 framing): one task per accepted connection.
-pub async fn serve_ice_tcp(st: Rc<ShardState>, stream: compio::net::TcpStream, remote: SocketAddr, local: SocketAddr) {
-    use compio::BufResult;
-    use compio::io::{AsyncReadExt, AsyncWriteExt};
+pub async fn serve_ice_tcp(st: Rc<ShardState>, stream: tokio::net::TcpStream, remote: SocketAddr, local: SocketAddr) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     const MAX_FRAME: usize = 65_535;
     // ICE consent checks run every few seconds on a live connection; the
     // first frame must come quickly so unauthenticated sockets don't linger
@@ -303,10 +402,10 @@ pub async fn serve_ice_tcp(st: Rc<ShardState>, stream: compio::net::TcpStream, r
     const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
     let queue = st.shard.engine.borrow_mut().tcp_open(local, remote);
+    let (mut reader, mut write) = stream.into_split();
     let writer = {
-        let stream = stream.clone();
         let queue = queue.clone();
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             let mut batch = Vec::new();
             let mut out = Vec::with_capacity(16 * 1024);
             while queue.drain_into(&mut batch).await {
@@ -314,8 +413,7 @@ pub async fn serve_ice_tcp(st: Rc<ShardState>, stream: compio::net::TcpStream, r
                 for f in batch.drain(..) {
                     out.extend_from_slice(&f);
                 }
-                let BufResult(res, b) = (&stream).write_all(std::mem::take(&mut out)).await;
-                out = b;
+                let res = write.write_all(&out).await;
                 if res.is_err() {
                     return;
                 }
@@ -348,10 +446,7 @@ pub async fn serve_ice_tcp(st: Rc<ShardState>, stream: compio::net::TcpStream, r
         };
         buf.reserve(need.clamp(2048, MAX_FRAME + 2).saturating_sub(buf.len()));
         let idle = if seen_frame { IDLE } else { FIRST_FRAME };
-        let Ok(BufResult(res, b)) = compio::time::timeout(idle, (&stream).append(std::mem::take(&mut buf))).await else {
-            break;
-        };
-        buf = b;
+        let Ok(res) = tokio::time::timeout(idle, reader.read_buf(&mut buf)).await else { break };
         match res {
             Ok(0) | Err(_) => break,
             Ok(_) => {}

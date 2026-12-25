@@ -1,40 +1,25 @@
-//! Redis client for compio shards: standalone, Sentinel and Cluster.
-//!
-//! - **Protocol**: RESP3 via `HELLO 3` with automatic RESP2 fallback.
-//! - **Pipelining**: one driver task per server connection writes every queued
-//!   command in a single syscall and matches replies in order.
-//! - **Sentinel**: the primary is resolved from the configured sentinels and
-//!   re-checked every second (as sockudo does); on failover the connection is
-//!   swapped so the next command reaches the new primary.
-//! - **Cluster**: CRC16 hash-slot routing (`{hashtag}` aware), `MOVED`/`ASK`
-//!   redirections, topology refresh on failures, startup discovery with backoff.
-//! - **Sharded pub/sub** (Redis 7+): [`Client::sharded_pubsub`] and
-//!   [`Client::spublish`] use `SSUBSCRIBE`/`SPUBLISH` routed to the primary
-//!   owning each channel's slot, so a message only crosses the shard that owns
-//!   it instead of being broadcast over the whole cluster bus. Outside a
-//!   cluster they fall back to classic `SUBSCRIBE`/`PUBLISH`.
-
-mod cluster;
-mod conn;
+//! Redis commands use redis-rs multiplexing and cluster routing. Connections
+//! are created on the control runtime and cloned by the media shards.
 mod pubsub;
-mod sharded;
 mod slot;
+mod tls;
 mod value;
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
+use redis::cluster::ClusterClientBuilder;
+use redis::cluster_async::ClusterConnection;
+use redis::sentinel::{SentinelClientBuilder, SentinelServerType};
+use redis::{ConnectionInfo, IntoConnectionInfo, ProtocolVersion, RedisConnectionInfo};
+use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
+use tokio::{runtime::Handle, sync::watch, time::timeout};
 
-pub use cluster::Cluster;
-pub use conn::{Conn, Protocol};
 pub use pubsub::{Message, PubSub};
 pub use slot::hash_slot;
 pub use value::Value;
 
-const SENTINEL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const SENTINEL_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
-const CLUSTER_CONNECT_ATTEMPTS: u32 = 8;
-const CLUSTER_CONNECT_BASE_DELAY: Duration = Duration::from_millis(200);
+const CONNECT: Duration = Duration::from_secs(3);
+const RESPONSE: Duration = Duration::from_secs(2);
 
 /// Commands that failed on a connection error or timeout (all clients).
 pub static CONNECTION_ERRORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -50,109 +35,222 @@ pub enum Error {
     Connection(String),
     #[error("redis error: {0}")]
     Server(String),
+    #[error("redis TLS: {0}")]
+    Tls(String),
     #[error("unexpected redis reply")]
     Unexpected,
 }
 
-/// Connection settings (mirrors LiveKit's `redis:` config section).
-#[derive(Debug, Clone, Default)]
-pub struct Options {
-    pub address: String,
-    pub username: String,
-    pub password: String,
-    pub db: u32,
-    pub cluster_addresses: Vec<String>,
-    pub sentinel_master_name: String,
-    pub sentinel_addresses: Vec<String>,
-    pub sentinel_username: String,
-    pub sentinel_password: String,
+pub use crabkit_config::RedisConfig as Options;
+
+struct Settings {
+    opts: Options,
+    certs: Option<redis::TlsCertificates>,
 }
 
-/// Encode a command as a RESP array of bulk strings (valid for RESP2 and RESP3).
-pub fn encode(args: &[&[u8]], out: &mut Vec<u8>) {
-    use std::io::Write;
-    let _ = write!(out, "*{}\r\n", args.len());
-    for a in args {
-        let _ = write!(out, "${}\r\n", a.len());
-        out.extend_from_slice(a);
-        out.extend_from_slice(b"\r\n");
+impl std::ops::Deref for Settings {
+    type Target = Options;
+    fn deref(&self) -> &Options {
+        &self.opts
     }
 }
 
-enum Inner {
-    Single(Conn),
-    Sentinel(Rc<SentinelState>),
-    Cluster(Rc<Cluster>),
+impl From<redis::RedisError> for Error {
+    fn from(err: redis::RedisError) -> Self {
+        if err.is_io_error() || err.is_timeout() || err.is_connection_dropped() {
+            Self::Connection(err.to_string())
+        } else {
+            Self::Server(err.to_string())
+        }
+    }
 }
 
-struct SentinelState {
-    opts: Options,
-    master: RefCell<(String, Conn)>,
+impl From<tokio::time::error::Elapsed> for Error {
+    fn from(_: tokio::time::error::Elapsed) -> Self {
+        Self::Connection("Redis operation timed out".into())
+    }
 }
 
-/// Shard-local client handle (cheap to clone).
+fn settings(user: &str, password: &str, db: u32) -> RedisConnectionInfo {
+    let mut info = RedisConnectionInfo::default().set_protocol(ProtocolVersion::RESP2).set_db(i64::from(db));
+    if !user.is_empty() {
+        info = info.set_username(user);
+    }
+    if !password.is_empty() {
+        info = info.set_password(password);
+    }
+    info
+}
+
+fn address(addr: &str, settings: RedisConnectionInfo) -> Result<ConnectionInfo, Error> {
+    let (host, port) = addr.rsplit_once(':').ok_or(Error::Unexpected)?;
+    let port: u16 = port.parse().map_err(|_| Error::Unexpected)?;
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    Ok((host, port).into_connection_info()?.set_redis_settings(settings))
+}
+
+impl Settings {
+    fn credentials(&self) -> RedisConnectionInfo {
+        settings(&self.username, &self.password, self.db)
+    }
+
+    fn cluster(&self) -> Result<ClusterClientBuilder, Error> {
+        let nodes = self
+            .cluster_addresses
+            .iter()
+            .map(|addr| address(addr, self.credentials()).map(|info| tls::transport(info, self.certs.is_some())))
+            .collect::<Result<Vec<_>, _>>()?;
+        let builder = ClusterClientBuilder::new(nodes);
+        let builder = match &self.certs {
+            Some(certs) => builder.tls(redis::TlsMode::Secure).certs(certs.clone()),
+            None => builder,
+        };
+        Ok(builder
+            .connection_timeout(CONNECT)
+            .response_timeout(RESPONSE)
+            .overall_response_timeout(Some(CONNECT + RESPONSE)))
+    }
+}
+
+#[derive(Clone)]
+enum Backend {
+    Single { client: redis::Client, commands: ConnectionManager },
+    Cluster(ClusterConnection),
+    Named(Arc<tls::Endpoint>, redis::aio::MultiplexedConnection),
+}
+
+async fn single(client: redis::Client) -> Result<Backend, Error> {
+    let config = ConnectionManagerConfig::new()
+        .set_connection_timeout(Some(CONNECT))
+        .set_response_timeout(Some(RESPONSE))
+        .set_number_of_retries(2);
+    let info = client.get_connection_info();
+    let v3 = redis::Client::open(
+        info.clone().set_redis_settings(info.redis_settings().clone().set_protocol(ProtocolVersion::RESP3)),
+    )?;
+    let commands = match v3.get_connection_manager_with_config(config.clone()).await {
+        Ok(c) => c,
+        // Older Redis servers do not support HELLO. Keep the dedicated
+        // pub/sub client on RESP2 so it works with both protocol versions.
+        Err(err) if !err.is_io_error() => client.get_connection_manager_with_config(config).await?,
+        Err(err) => return Err(err.into()),
+    };
+    Ok(Backend::Single { client, commands })
+}
+
+async fn sentinel(opts: &Settings) -> Result<watch::Receiver<Backend>, Error> {
+    let nodes = opts
+        .sentinel_addresses
+        .iter()
+        .map(|addr| {
+            let info = address(addr, RedisConnectionInfo::default())?;
+            Ok::<_, Error>(tls::transport(info, opts.certs.is_some()).addr().clone())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut builder = SentinelClientBuilder::new(nodes, &opts.sentinel_master_name, SentinelServerType::Master)?
+        .set_client_to_redis_db(i64::from(opts.db))
+        .set_client_to_redis_protocol(ProtocolVersion::RESP2);
+    if !opts.username.is_empty() {
+        builder = builder.set_client_to_redis_username(&opts.username);
+    }
+    if !opts.password.is_empty() {
+        builder = builder.set_client_to_redis_password(&opts.password);
+    }
+    if !opts.sentinel_username.is_empty() {
+        builder = builder.set_client_to_sentinel_username(&opts.sentinel_username);
+    }
+    if !opts.sentinel_password.is_empty() {
+        builder = builder.set_client_to_sentinel_password(&opts.sentinel_password);
+    }
+    if let Some(certs) = &opts.certs {
+        builder = builder
+            .set_client_to_sentinel_tls_mode(redis::TlsMode::Secure)
+            .set_client_to_sentinel_certificates(certs.clone())
+            .set_client_to_redis_tls_mode(redis::TlsMode::Secure)
+            .set_client_to_redis_certificates(certs.clone());
+    }
+    let mut sentinel = builder.build()?;
+    let first = timeout(CONNECT, sentinel.async_get_client()).await??;
+    let mut current = first.get_connection_info().addr().clone();
+    let (tx, rx) = watch::channel(single(first).await?);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            let Ok(Ok(next)) = timeout(RESPONSE, sentinel.async_get_client()).await else {
+                continue;
+            };
+            let addr = next.get_connection_info().addr().clone();
+            if addr != current
+                && let Ok(Ok(backend)) = timeout(CONNECT, single(next)).await
+            {
+                tx.send_replace(backend);
+                current = addr;
+            }
+        }
+    });
+    Ok(rx)
+}
+
 #[derive(Clone)]
 pub struct Client {
-    inner: Rc<Inner>,
-    opts: Rc<Options>,
+    backend: watch::Receiver<Backend>,
+    options: Arc<Settings>,
+    control: Handle,
 }
 
 impl Client {
-    /// Connect according to `opts`: cluster if `cluster_addresses` is set,
-    /// Sentinel if `sentinel_master_name` is set, standalone otherwise.
     pub async fn connect(opts: Options) -> Result<Self, Error> {
-        let inner = if !opts.cluster_addresses.is_empty() {
-            let mut delay = CLUSTER_CONNECT_BASE_DELAY;
-            let mut attempt = 0;
-            loop {
-                match Cluster::connect(opts.clone()).await {
-                    Ok(c) => break Inner::Cluster(Rc::new(c)),
-                    Err(e) if attempt + 1 < CLUSTER_CONNECT_ATTEMPTS => {
-                        tracing::warn!("redis cluster discovery failed (attempt {}): {e}", attempt + 1);
-                        compio::time::sleep(delay).await;
-                        delay = (delay * 2).min(Duration::from_secs(5));
-                        attempt += 1;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        } else if !opts.sentinel_master_name.is_empty() {
-            let addr = resolve_master(&opts).await?;
-            let conn = Conn::spawn(addr.clone(), opts.clone());
-            let st = Rc::new(SentinelState { opts: opts.clone(), master: RefCell::new((addr, conn)) });
-            compio::runtime::spawn(watch_master(Rc::downgrade(&st))).detach();
-            Inner::Sentinel(st)
-        } else {
-            Inner::Single(Conn::spawn(opts.address.clone(), opts.clone()))
-        };
-        Ok(Self { inner: Rc::new(inner), opts: Rc::new(opts) })
-    }
-
-    /// A pub/sub connection to the same deployment, and its message stream.
-    pub fn pubsub(&self) -> (PubSub, crossfire::AsyncRx<crossfire::mpsc::List<Message>>) {
-        let o = &*self.opts;
-        let target = if !o.cluster_addresses.is_empty() {
-            pubsub::Target::Cluster(o.cluster_addresses.clone())
-        } else if !o.sentinel_master_name.is_empty() {
-            pubsub::Target::Sentinel(o.clone())
-        } else {
-            pubsub::Target::Addr(o.address.clone())
-        };
-        PubSub::spawn(target, o.clone())
-    }
-
-    /// A sharded pub/sub subscription set and its message stream.
-    ///
-    /// On Redis Cluster every channel is subscribed with `SSUBSCRIBE` on the
-    /// primary owning its hash slot (one connection per such primary); the
-    /// subscription follows slot migrations and failovers. Publish to these
-    /// channels with [`Client::spublish`]. Standalone and Sentinel
-    /// deployments get exactly [`Client::pubsub`] (classic `SUBSCRIBE`).
-    pub fn sharded_pubsub(&self) -> (PubSub, crossfire::AsyncRx<crossfire::mpsc::List<Message>>) {
-        match &*self.inner {
-            Inner::Cluster(c) => sharded::spawn(c.clone(), (*self.opts).clone()),
-            _ => self.pubsub(),
+        let tls = tls::load(&opts)?;
+        if tls.is_some() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
+        let opts = Settings { opts, certs: tls };
+        let backend = if !opts.cluster_addresses.is_empty() {
+            let client = opts.cluster()?.build()?;
+            let mut delay = Duration::from_millis(200);
+            let mut attempts = 0;
+            let connection = loop {
+                attempts += 1;
+                match client.get_async_connection().await {
+                    Ok(c) => break c,
+                    Err(err) if attempts >= 8 => return Err(err.into()),
+                    Err(_) => {
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                    }
+                }
+            };
+            watch::channel(Backend::Cluster(connection)).1
+        } else if !opts.sentinel_master_name.is_empty() {
+            sentinel(&opts).await?
+        } else {
+            let info = address(&opts.address, opts.credentials())?;
+            if let Some(certs) = &opts.certs
+                && opts.tls.enabled
+                && !opts.tls.server_name.is_empty()
+            {
+                let endpoint = tls::Endpoint::new(&opts.address, &opts.tls.server_name, opts.credentials(), certs)?;
+                let backend = endpoint.start().await?;
+                return Ok(Self { backend, options: Arc::new(opts), control: Handle::current() });
+            }
+            let client = match &opts.certs {
+                Some(certs) => redis::Client::build_with_tls(tls::transport(info, true), certs.clone())?,
+                None => redis::Client::open(info)?,
+            };
+            watch::channel(timeout(CONNECT + RESPONSE, single(client)).await??).1
+        };
+        Ok(Self { backend, options: Arc::new(opts), control: Handle::current() })
+    }
+
+    pub fn pubsub(&self) -> (PubSub, crossfire::AsyncRx<crossfire::mpsc::List<Message>>) {
+        PubSub::spawn(self.clone(), false)
+    }
+
+    pub fn sharded_pubsub(&self) -> (PubSub, crossfire::AsyncRx<crossfire::mpsc::List<Message>>) {
+        PubSub::spawn(self.clone(), !self.options.cluster_addresses.is_empty())
     }
 
     pub async fn publish(&self, channel: &str, payload: &[u8]) -> Result<(), Error> {
@@ -162,7 +260,7 @@ impl Client {
     /// Publish to a sharded channel: `SPUBLISH` routed by the channel's slot
     /// on Redis Cluster, classic `PUBLISH` elsewhere.
     pub async fn spublish(&self, channel: &str, payload: &[u8]) -> Result<(), Error> {
-        let verb: &[u8] = if matches!(&*self.inner, Inner::Cluster(_)) { b"SPUBLISH" } else { b"PUBLISH" };
+        let verb: &[u8] = if !self.options.cluster_addresses.is_empty() { b"SPUBLISH" } else { b"PUBLISH" };
         self.cmd(&[verb, channel.as_bytes(), payload]).await.map(|_| ())
     }
 
@@ -223,18 +321,25 @@ impl Client {
     }
 
     pub async fn cmd(&self, args: &[&[u8]]) -> Result<Value, Error> {
-        let reply = match &*self.inner {
-            Inner::Single(c) => c.cmd(args).await?,
-            Inner::Sentinel(s) => {
-                let conn = s.master.borrow().1.clone();
-                conn.cmd(args).await?
-            }
-            Inner::Cluster(c) => c.cmd(args).await?,
-        };
-        match reply {
-            Value::Error(e) => Err(Error::Server(e)),
-            v => Ok(v),
+        let mut cmd = redis::Cmd::new();
+        for arg in args {
+            cmd.arg(*arg);
         }
+        let backend = self.backend.borrow().clone();
+        let result = timeout(CONNECT + RESPONSE, async {
+            match backend {
+                Backend::Single { mut commands, .. } => cmd.query_async::<redis::Value>(&mut commands).await,
+                Backend::Named(_, mut c) => cmd.query_async::<redis::Value>(&mut c).await,
+                Backend::Cluster(mut c) => cmd.query_async::<redis::Value>(&mut c).await,
+            }
+        })
+        .await
+        .map_err(Error::from)
+        .and_then(|reply| reply.map_err(Error::from));
+        if matches!(result, Err(Error::Connection(_))) {
+            CONNECTION_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
+        result.map(Value::from)
     }
 
     pub async fn hget(&self, key: &str, field: &str) -> Result<Option<Vec<u8>>, Error> {
@@ -250,7 +355,11 @@ impl Client {
 
     /// `true` if the field was created (it did not exist).
     pub async fn hsetnx(&self, key: &str, field: &str, value: &[u8]) -> Result<bool, Error> {
-        self.cmd(&[b"HSETNX", key.as_bytes(), field.as_bytes(), value]).await?.as_int().map(|n| n == 1).ok_or(Error::Unexpected)
+        self.cmd(&[b"HSETNX", key.as_bytes(), field.as_bytes(), value])
+            .await?
+            .as_int()
+            .map(|n| n == 1)
+            .ok_or(Error::Unexpected)
     }
 
     pub async fn hdel(&self, key: &str, field: &str) -> Result<(), Error> {
@@ -262,83 +371,9 @@ impl Client {
     }
 }
 
-/// One connection per configured sentinel.
-fn sentinel_conns(opts: &Options) -> Vec<(String, Conn)> {
-    let sopts = Options {
-        username: opts.sentinel_username.clone(),
-        password: opts.sentinel_password.clone(),
-        ..Default::default()
-    };
-    opts.sentinel_addresses.iter().map(|s| (s.clone(), Conn::spawn(s.clone(), sopts.clone()))).collect()
-}
-
-/// Ask each sentinel for the current primary; first answer wins.
-pub(crate) async fn resolve_master(opts: &Options) -> Result<String, Error> {
-    resolve_master_with(opts, &sentinel_conns(opts)).await
-}
-
-async fn resolve_master_with(opts: &Options, conns: &[(String, Conn)]) -> Result<String, Error> {
-    use futures_util::FutureExt;
-    let mut last = Error::Connection("no sentinels configured".into());
-    for (s, conn) in conns {
-        let args: [&[u8]; 3] = [b"SENTINEL", b"get-master-addr-by-name", opts.sentinel_master_name.as_bytes()];
-        let query = conn.cmd(&args).fuse();
-        let timeout = compio::time::sleep(SENTINEL_QUERY_TIMEOUT).fuse();
-        futures_util::pin_mut!(query, timeout);
-        let reply = futures_util::select_biased! {
-            r = query => r,
-            _ = timeout => Err(Error::Connection(format!("sentinel {s} timed out"))),
-        };
-        match reply {
-            Ok(Value::Array(v)) if v.len() >= 2 => {
-                let host = v[0].clone().into_bytes().map(|b| String::from_utf8_lossy(&b).into_owned());
-                let port = v[1].as_int();
-                if let (Some(h), Some(p)) = (host, port) {
-                    return Ok(format!("{h}:{p}"));
-                }
-                last = Error::Unexpected;
-            }
-            Ok(Value::Nil) => last = Error::Server(format!("sentinel {s}: unknown master")),
-            Ok(_) => last = Error::Unexpected,
-            Err(e) => last = e,
-        }
-    }
-    Err(last)
-}
-
-/// Re-resolve the primary every second; swap the connection on failover.
-async fn watch_master(state: std::rc::Weak<SentinelState>) {
-    // persistent sentinel connections: re-checking every second over fresh
-    // connections would cost nodes x cores TCP+HELLO handshakes per second
-    let conns = match state.upgrade() {
-        Some(st) => sentinel_conns(&st.opts),
-        None => return,
-    };
-    loop {
-        compio::time::sleep(SENTINEL_CHECK_INTERVAL).await;
-        let Some(st) = state.upgrade() else { return };
-        match resolve_master_with(&st.opts, &conns).await {
-            Ok(addr) if addr != st.master.borrow().0 => {
-                tracing::warn!(new_primary = %addr, "redis sentinel primary changed, reconnecting");
-                let conn = Conn::spawn(addr.clone(), st.opts.clone());
-                *st.master.borrow_mut() = (addr, conn);
-            }
-            Ok(_) => {}
-            Err(e) => tracing::debug!("sentinel check failed: {e}"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn encodes_resp() {
-        let mut v = Vec::new();
-        encode(&[b"HGET", b"k", b"f"], &mut v);
-        assert_eq!(v, b"*3\r\n$4\r\nHGET\r\n$1\r\nk\r\n$1\r\nf\r\n");
-    }
 
     #[test]
     fn keyslots_follow_hashtags() {
@@ -347,7 +382,7 @@ mod tests {
     }
 
     /// Needs a local redis-server on 6379; skipped when unavailable.
-    #[compio::test]
+    #[tokio::test]
     async fn standalone_resp3_roundtrip() {
         if std::net::TcpStream::connect("127.0.0.1:6379").is_err() {
             return;

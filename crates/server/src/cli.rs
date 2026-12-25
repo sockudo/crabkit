@@ -186,17 +186,8 @@ pub fn list_nodes(c: &Config) -> ExitCode {
         eprintln!("redis is required for list-nodes");
         return ExitCode::FAILURE;
     }
-    let opts = crabkit_redis::Options {
-        address: c.redis.address.clone(),
-        username: c.redis.username.clone(),
-        password: c.redis.password.clone(),
-        db: c.redis.db,
-        cluster_addresses: c.redis.cluster_addresses.clone(),
-        sentinel_master_name: c.redis.sentinel_master_name.clone(),
-        sentinel_addresses: c.redis.sentinel_addresses.clone(),
-        ..Default::default()
-    };
-    let rt = match compio::runtime::Runtime::new() {
+    let opts = c.redis.clone();
+    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("{e}");

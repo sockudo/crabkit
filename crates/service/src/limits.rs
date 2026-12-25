@@ -125,7 +125,7 @@ pub async fn sample_load(st: Rc<crate::ctx::ShardState>) {
             }
         }
         last = Some((now, bytes));
-        compio::time::sleep(every).await;
+        tokio::time::sleep(every).await;
     }
 }
 

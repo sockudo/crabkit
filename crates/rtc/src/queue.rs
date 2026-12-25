@@ -321,7 +321,7 @@ mod tests {
     fn drain_resets_bytes() {
         let q = LocalQueue::media(100);
         q.push(vec![1; 60]);
-        let rt = compio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let mut out = Vec::new();
         assert!(rt.block_on(q.drain_into(&mut out)));
         assert_eq!(q.queued_bytes(), 0);

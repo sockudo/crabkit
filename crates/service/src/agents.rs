@@ -6,7 +6,6 @@
 //! started jobs are recorded back on the room's shard.
 
 use std::cell::{Cell, RefCell};
-use std::os::fd::AsFd;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -75,48 +74,43 @@ pub struct Registry {
 // ------------------------------------------------------------------- entry
 
 /// `GET /agent`: authenticate, then serve the worker on shard 0.
-pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: SocketAddr) {
+pub async fn handle(st: Rc<ShardState>, conn: Conn, req: Request, remote: SocketAddr) {
     if !req.is_websocket_upgrade() {
-        let _ = conn.write_response(&Response::text(404, ""), false).await;
+        conn.respond(Response::text(404, ""));
         return;
     }
     let v = match crate::auth::authenticate(&st.svc, &req) {
         Ok(Some(v)) if v.grants.video().agent => v,
         Ok(_) => {
-            let _ = conn.write_response(&Response::text(401, "permissions denied"), false).await;
+            conn.respond(Response::text(401, "permissions denied"));
             return;
         }
         Err(r) => {
-            let _ = conn.write_response(&r, false).await;
+            conn.respond(r);
             return;
         }
     };
     let home = crabkit_rt::ShardId(0);
     if st.id == home {
-        let (stream, leftover) = conn.into_parts();
-        serve(st, stream, leftover, req, v, remote).await;
+        serve(st, conn, req, v, remote).await;
         return;
     }
-    let (stream, leftover) = conn.into_parts();
-    let Ok(fd) = stream.as_fd().try_clone_to_owned() else { return };
-    drop(stream);
-    let h = Handoff { stream: std::net::TcpStream::from(fd), leftover, req, verified: v, remote };
+    let h = Handoff { conn, req, verified: v, remote };
     let _ = st.mesh.send(home, ShardMsg::Agent(Box::new(h)));
 }
 
 pub async fn serve_handoff(st: Rc<ShardState>, h: Handoff) {
-    if let Ok(s) = compio::net::TcpStream::from_std(h.stream) {
-        serve(st, s, h.leftover, h.req, h.verified, h.remote).await;
-    }
+    serve(st, h.conn, h.req, h.verified, h.remote).await;
 }
 
-async fn serve(st: Rc<ShardState>, stream: compio::net::TcpStream, leftover: Vec<u8>, req: Request, v: Verified, remote: SocketAddr) {
-    let Some(handshake) = ws::handshake_response(&req) else { return };
-    let mut conn = Conn::with_buffered(stream, leftover);
-    if conn.write_raw(handshake).await.is_err() {
+async fn serve(st: Rc<ShardState>, mut conn: Conn, req: Request, v: Verified, remote: SocketAddr) {
+    let Some(handshake) = ws::handshake_response(&req) else {
+        conn.respond(Response::text(400, "invalid websocket handshake"));
         return;
-    }
-    let (stream, buffered) = conn.into_parts();
+    };
+    let Ok((stream, buffered)) = conn.upgrade(handshake).await else {
+        return;
+    };
     let (mut reader, mut writer) = ws::into_split(stream, buffered, 1 << 20);
     let json = Rc::new(Cell::new(false));
     // a worker that stops reading is closed rather than buffered forever
@@ -126,7 +120,7 @@ async fn serve(st: Rc<ShardState>, stream: compio::net::TcpStream, leftover: Vec
     );
     let writer_task = {
         let (out, json) = (out.clone(), json.clone());
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             let mut batch = Vec::new();
             while out.drain_into(&mut batch).await {
                 for m in batch.drain(..) {
@@ -151,7 +145,7 @@ async fn serve(st: Rc<ShardState>, stream: compio::net::TcpStream, leftover: Vec
     let deadline = Instant::now() + REGISTER_TIMEOUT;
     let reg = loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match compio::time::timeout(left, next_message(&mut reader, &json)).await {
+        match tokio::time::timeout(left, next_message(&mut reader, &json)).await {
             Ok(Some(In::Register(r))) => break r,
             Ok(Some(In::Ping(p))) => {
                 out.push(pong(&p));
@@ -240,10 +234,9 @@ async fn serve(st: Rc<ShardState>, stream: compio::net::TcpStream, leftover: Vec
                     ..Default::default()
                 };
                 let (st, worker) = (st.clone(), worker.clone());
-                compio::runtime::spawn(async move {
+                tokio::task::spawn_local(async move {
                     let _ = assign(&st, &worker, job).await;
-                })
-                .detach();
+                });
             }
             In::MigrateJob(_) => {}
             In::CreateJobToken(r) => worker.send(Out::CreateJobToken(pb::CreateJobTokenResponse {
@@ -332,7 +325,7 @@ async fn assign(st: &Rc<ShardState>, w: &Rc<Worker>, mut job: pb::Job) -> Result
         return Err(false);
     }
     w.send(Out::Availability(pb::AvailabilityRequest { job: Some(job.clone()), resuming: false }));
-    let res = compio::time::timeout(ASSIGN_TIMEOUT, rx.recv_async()).await;
+    let res = tokio::time::timeout(ASSIGN_TIMEOUT, rx.recv_async()).await;
     w.pending.borrow_mut().remove(&job.id);
     let res = match res {
         Ok(Ok(r)) => r,

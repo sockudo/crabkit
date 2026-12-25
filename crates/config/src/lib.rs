@@ -315,9 +315,24 @@ pub struct RedisConfig {
     pub password: String,
     pub db: u32,
     pub use_tls: bool,
+    pub tls: RedisTls,
+    pub sentinel_username: String,
+    pub sentinel_password: String,
     pub sentinel_master_name: String,
     pub sentinel_addresses: Vec<String>,
     pub cluster_addresses: Vec<String>,
+}
+
+/// LiveKit redis.tls settings. Certificate and private key paths refer to PEM files.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RedisTls {
+    pub enabled: bool,
+    pub insecure: bool,
+    pub server_name: String,
+    pub ca_cert_file: String,
+    pub client_cert_file: String,
+    pub client_key_file: String,
 }
 
 impl RedisConfig {

@@ -1,18 +1,16 @@
 [package]
 name = "crabkit-http"
-description = "Minimal HTTP/1.1 server + RFC 6455 WebSocket on compio (io_uring)"
+description = "Axum HTTP and WebSocket upgrade adapters"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-compio = { workspace = true, features = ["net", "io", "runtime", "time"] }
-httparse.workspace = true
-aws-lc-rs.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+
+tokio.workspace = true
 base64.workspace = true
-memchr.workspace = true
 bytes.workspace = true
 sockudo-ws.workspace = true
-
-[dev-dependencies]
-compio = { workspace = true, features = ["net", "io", "runtime", "macros"] }

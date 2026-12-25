@@ -13,7 +13,7 @@ fn cli(args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-#[compio::test]
+#[tokio::test]
 async fn cluster_routing_and_moved() {
     let Ok(seed) = std::env::var("REDIS_CLUSTER") else { return };
     let c = Client::connect(Options { cluster_addresses: vec![seed.clone()], ..Default::default() }).await.unwrap();
@@ -63,7 +63,7 @@ async fn cluster_routing_and_moved() {
     c.cmd(&[b"DEL", b"ck:moved"]).await.unwrap();
 }
 
-#[compio::test]
+#[tokio::test]
 async fn sentinel_failover() {
     let Ok(sentinel) = std::env::var("REDIS_SENTINEL") else { return };
     let opts = Options {
@@ -86,7 +86,7 @@ async fn sentinel_failover() {
             ok_after = true;
             break;
         }
-        compio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(ok_after, "client did not follow the sentinel failover");
     assert_eq!(c.hget("ck:sentinel", "f").await.unwrap(), Some(b"2".to_vec()));

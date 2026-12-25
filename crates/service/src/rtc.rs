@@ -3,7 +3,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -106,7 +105,12 @@ fn join_request(req: &Request) -> Result<Option<pb::JoinRequest>, Response> {
 }
 
 /// `ValidateConnectRequest`: grants → join parameters, or an HTTP error.
-pub(crate) fn validate(st: &ShardState, req: &Request, v: &Verified, remote: SocketAddr) -> Result<JoinParams, Response> {
+pub(crate) fn validate(
+    st: &ShardState,
+    req: &Request,
+    v: &Verified,
+    remote: SocketAddr,
+) -> Result<JoinParams, Response> {
     let mut params = validate_grants(st, req, v, remote)?;
     params.ice_servers = st.svc.ice_servers_for(&v.api_key, &params.grants.identity);
     Ok(params)
@@ -195,7 +199,8 @@ fn validate_grants(st: &ShardState, req: &Request, v: &Verified, remote: SocketA
             reconnect_reason: jr.reconnect_reason,
             disable_ice_lite: cs.disable_ice_lite,
             metadata: (!jr.metadata.is_empty()).then_some(jr.metadata),
-            attributes: (!jr.participant_attributes.is_empty()).then(|| jr.participant_attributes.into_iter().collect()),
+            attributes: (!jr.participant_attributes.is_empty())
+                .then(|| jr.participant_attributes.into_iter().collect()),
             room_config,
             single_pc: true,
             add_track_requests: jr.add_track_requests,
@@ -251,20 +256,20 @@ pub async fn validate_endpoint(st: &Rc<ShardState>, req: &Request, remote: Socke
 }
 
 /// `/rtc` WebSocket request on the accepting shard.
-pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: SocketAddr) {
+pub async fn handle(st: Rc<ShardState>, conn: Conn, req: Request, remote: SocketAddr) {
     let fail = |status: u16, msg: &str| Response::text(status, msg.to_owned());
     if !req.is_websocket_upgrade() {
-        let _ = conn.write_response(&fail(404, ""), false).await;
+        conn.respond(fail(404, ""));
         return;
     }
     let v = match crate::auth::authenticate(&st.svc, &req) {
         Ok(Some(v)) => v,
         Ok(None) => {
-            let _ = conn.write_response(&fail(401, "no permissions to access the room"), false).await;
+            conn.respond(fail(401, "no permissions to access the room"));
             return;
         }
         Err(r) => {
-            let _ = conn.write_response(&r, false).await;
+            conn.respond(r);
             return;
         }
     };
@@ -274,7 +279,7 @@ pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: So
             (p.room, create)
         }
         Err(r) => {
-            let _ = conn.write_response(&r, false).await;
+            conn.respond(r);
             return;
         }
     };
@@ -283,63 +288,43 @@ pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: So
         match st.route_room(&room, may_create).await {
             crate::cluster::Route::Local => {}
             crate::cluster::Route::Remote(owner) => {
-                let (stream, leftover) = conn.into_parts();
-                crate::cluster::proxy_ws(stream, leftover, &req, owner).await;
+                crate::cluster::proxy_ws(conn, &req, owner).await;
                 return;
             }
             crate::cluster::Route::Peer(node) => {
                 // a livekit-server node: relay over psrpc from core 0
-                let (stream, leftover) = conn.into_parts();
                 if st.id.index() == 0 {
-                    crate::relay::relay_ws(st, stream, leftover, req, v, remote, node).await;
+                    crate::relay::relay_ws(st, conn, req, v, remote, node).await;
                     return;
                 }
-                let owned = match stream.as_fd().try_clone_to_owned() {
-                    Ok(fd) => fd,
-                    Err(e) => {
-                        tracing::warn!("dup for handoff: {e}");
-                        return;
-                    }
-                };
-                drop(stream);
-                let h = Handoff { stream: std::net::TcpStream::from(owned), leftover, req, verified: v, remote };
+                let h = Handoff { conn, req, verified: v, remote };
                 if st.mesh.send(ShardId(0), ShardMsg::SignalRelay(Box::new(h), node)).is_err() {
                     tracing::warn!("core 0 unavailable for signal relay");
                 }
                 return;
             }
             crate::cluster::Route::NotFound => {
-                let _ = conn.write_response(&fail(404, "requested room does not exist"), false).await;
+                conn.respond(fail(404, "requested room does not exist"));
                 return;
             }
             crate::cluster::Route::Unavailable => {
-                let _ = conn.write_response(&fail(503, "room routing unavailable, retry"), false).await;
+                conn.respond(fail(503, "room routing unavailable, retry"));
                 return;
             }
         }
     }
     // livekit-server: a room whose node is over its limits takes nobody new
     if st.over_limits() {
-        let _ = conn.write_response(&fail(503, "node has exceeded its configured limit"), false).await;
+        conn.respond(fail(503, "node has exceeded its configured limit"));
         return;
     }
     let target = st.shard_for(&room);
     if target == st.id {
-        let (stream, leftover) = conn.into_parts();
-        serve(st, stream, leftover, req, v, remote).await;
+        serve(st, conn, req, v, remote).await;
         return;
     }
     // hand the socket to the room's shard
-    let (stream, leftover) = conn.into_parts();
-    let owned = match stream.as_fd().try_clone_to_owned() {
-        Ok(fd) => fd,
-        Err(e) => {
-            tracing::warn!("dup for handoff: {e}");
-            return;
-        }
-    };
-    drop(stream);
-    let handoff = Handoff { stream: std::net::TcpStream::from(owned), leftover, req, verified: v, remote };
+    let handoff = Handoff { conn, req, verified: v, remote };
     if st.mesh.send(target, ShardMsg::Signal(Box::new(handoff))).is_err() {
         tracing::warn!(%target, "shard unavailable for handoff");
     }
@@ -347,40 +332,25 @@ pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: So
 
 /// Entry point on the room's shard for a handed-off socket.
 pub async fn serve_handoff(st: Rc<ShardState>, h: Handoff) {
-    let stream = match compio::net::TcpStream::from_std(h.stream) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("adopt handed-off socket: {e}");
-            return;
-        }
-    };
-    serve(st, stream, h.leftover, h.req, h.verified, h.remote).await;
+    serve(st, h.conn, h.req, h.verified, h.remote).await;
 }
 
-async fn serve(
-    st: Rc<ShardState>,
-    stream: compio::net::TcpStream,
-    leftover: Vec<u8>,
-    req: Request,
-    v: Verified,
-    remote: SocketAddr,
-) {
-    let mut conn = Conn::with_buffered(stream, leftover);
+async fn serve(st: Rc<ShardState>, mut conn: Conn, req: Request, v: Verified, remote: SocketAddr) {
     let params = match validate(&st, &req, &v, remote) {
         Ok(p) => p,
         Err(r) => {
-            let _ = conn.write_response(&r, false).await;
+            conn.respond(r);
             return;
         }
     };
     if let Err(r) = check_room_exists(&st, &params).await {
-        let _ = conn.write_response(&r, false).await;
+        conn.respond(r);
         return;
     }
     let mut params = params;
     start_room_composite(&st, &mut params).await;
     let Some(handshake) = ws::handshake_response(&req) else {
-        let _ = conn.write_response(&Response::text(400, "bad websocket handshake"), false).await;
+        conn.respond(Response::text(400, "bad websocket handshake"));
         return;
     };
     let room = params.room.clone();
@@ -396,9 +366,7 @@ async fn serve(
         Ok(j) => j,
         Err(JoinError::StateMismatch(leave)) => {
             // LiveKit answers a resume for an unknown session over the socket
-            let Ok(data) = conn.write_raw(handshake).await else { return };
-            drop(data);
-            let (stream, buffered) = conn.into_parts();
+            let Ok((stream, buffered)) = conn.upgrade(handshake).await else { return };
             let (_r, mut w) = ws::into_split(stream, buffered, 1 << 20);
             let msg = pb::SignalResponse { message: Some(pb::signal_response::Message::Leave(leave)) };
             let _ = w.send_binary(msg.encode_to_vec().into()).await;
@@ -407,36 +375,35 @@ async fn serve(
             return;
         }
         Err(e) => {
-            let _ = conn.write_response(&Response::text(e.http_status(), e.to_string()), false).await;
+            conn.respond(Response::text(e.http_status(), e.to_string()));
             return;
         }
     };
-    if conn.write_raw(handshake).await.is_err() {
+    let Ok((stream, buffered)) = conn.upgrade(handshake).await else {
         st.shard.engine.borrow_mut().signal_closed(joined.pid, &joined.signal, Instant::now());
         return;
-    }
+    };
     let limit = st.svc.config.limit.signal_message_size_limit.max(64 * 1024);
-    let (stream, buffered) = conn.into_parts();
     let (mut reader, mut writer) = ws::into_split(stream, buffered, limit);
     let json_mode = Rc::new(Cell::new(false));
 
     // writer: drain the participant's signal queue
     let queue = joined.signal.clone();
     let json = json_mode.clone();
-    let writer_task = compio::runtime::spawn(async move {
+    let writer_task = tokio::task::spawn_local(async move {
         let mut batch = Vec::with_capacity(16);
         let mut hold_answer = offer_in_join;
         while queue.drain_into(&mut batch).await {
             let split = if std::mem::take(&mut hold_answer) { join_then_more(&batch) } else { None };
             for (i, msg) in batch.drain(..).enumerate() {
                 if Some(i) == split {
-                    compio::time::sleep(JOIN_OFFER_ANSWER_DELAY).await;
+                    tokio::time::sleep(JOIN_OFFER_ANSWER_DELAY).await;
                 }
                 let Some(frame) = signal_frame(&msg, json.get()) else { continue };
                 drop(msg);
                 // a client that stopped reading must not pin this task (and
                 // its queue) forever
-                match compio::time::timeout(SIGNAL_WRITE_TIMEOUT, writer.send(frame)).await {
+                match tokio::time::timeout(SIGNAL_WRITE_TIMEOUT, writer.send(frame)).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(_)) | Err(_) => return,
                 }
@@ -450,9 +417,9 @@ async fn serve(
         let st = st.clone();
         let identity = identity.clone();
         let (queue, pid) = (joined.signal.clone(), joined.pid);
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             loop {
-                compio::time::sleep(REFRESH_INTERVAL).await;
+                tokio::time::sleep(REFRESH_INTERVAL).await;
                 if queue.is_closed() {
                     return;
                 }
@@ -469,7 +436,7 @@ async fn serve(
         let queue = joined.signal.clone();
         async move {
             while !queue.is_closed() {
-                compio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
     };
@@ -505,8 +472,11 @@ async fn serve(
     st.shard.engine.borrow_mut().signal_closed(joined.pid, &joined.signal, Instant::now());
     st.pump_events();
     joined.signal.close();
-    let _ = compio::time::timeout(SIGNAL_WRITE_TIMEOUT, writer_task).await;
-    drop(refresher);
+    let mut writer_task = writer_task;
+    if tokio::time::timeout(SIGNAL_WRITE_TIMEOUT, &mut writer_task).await.is_err() {
+        writer_task.abort();
+    }
+    refresher.abort();
 }
 
 /// Longest a single signal message may take to write before the client is
@@ -546,7 +516,8 @@ pub(crate) fn signal_frame(item: &SignalItem, json: bool) -> Option<ws::Message>
 /// like livekit-server (which retries the session once the room exists), a
 /// failure leaves the join going ahead without the egress.
 pub(crate) async fn start_room_composite(st: &Rc<ShardState>, params: &mut JoinParams) {
-    let Some(composite) = params.room_config.as_mut().and_then(|rc| rc.egress.as_mut()).and_then(|e| e.room.take()) else {
+    let Some(composite) = params.room_config.as_mut().and_then(|rc| rc.egress.as_mut()).and_then(|e| e.room.take())
+    else {
         return;
     };
     let rc = params.room_config.as_ref().expect("checked");
@@ -613,7 +584,12 @@ mod tests {
         vec![
             Resp::Update(pb::ParticipantUpdate { participants: (0..20).map(info).collect() }),
             Resp::RoomUpdate(pb::RoomUpdate {
-                room: Some(pb::Room { sid: "RM_x".into(), name: "r".into(), num_participants: 20, ..Default::default() }),
+                room: Some(pb::Room {
+                    sid: "RM_x".into(),
+                    name: "r".into(),
+                    num_participants: 20,
+                    ..Default::default()
+                }),
             }),
             Resp::SpeakersChanged(pb::SpeakersChanged {
                 speakers: vec![pb::SpeakerInfo { sid: "PA_1".into(), level: 0.5, active: true }],

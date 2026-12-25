@@ -11,9 +11,10 @@ crabkit-auth.workspace = true
 crabkit-config.workspace = true
 crabkit-sfu.workspace = true
 str0m.workspace = true
-compio = { workspace = true, features = ["net", "runtime", "time"] }
+tokio.workspace = true
 socket2.workspace = true
 libc.workspace = true
+rustix.workspace = true
 rustc-hash.workspace = true
 fastrand.workspace = true
 bytes.workspace = true

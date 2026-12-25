@@ -148,12 +148,16 @@ mod tests {
         c.apply_overrides(&[
             ("rtc.force_tcp".into(), "true".into()),
             ("redis.address".into(), "10.0.0.1:6379".into()),
+            ("redis.tls.enabled".into(), "true".into()),
+            ("redis.tls.server_name".into(), "cache.example.org".into()),
             ("room.empty_timeout".into(), "42".into()),
             ("rtc.udp_port".into(), "9000-9010".into()),
             ("psrpc.timeout".into(), "7s".into()),
         ])
         .unwrap();
         assert!(c.rtc.force_tcp);
+        assert!(c.redis.tls.enabled);
+        assert_eq!(c.redis.tls.server_name, "cache.example.org");
         assert_eq!(c.redis.address, "10.0.0.1:6379");
         assert_eq!(c.room.empty_timeout, 42);
         assert_eq!((c.rtc.udp_port.start, c.rtc.udp_port.end), (9000, 9010));

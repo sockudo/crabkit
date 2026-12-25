@@ -17,11 +17,11 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use compio::BufResult;
-use compio::io::{AsyncReadExt, AsyncWriteExt};
-use compio::net::TcpStream;
 use crabkit_http::{Request, Response};
 use crabkit_proto as pb;
+use hyper_util::rt::TokioIo;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 
 use crate::ctx::ShardState;
 
@@ -76,7 +76,6 @@ pub fn is_forwarded(req: &Request) -> bool {
         })
 }
 
-
 pub enum Route {
     Local,
     /// a crabkit node, connected to directly
@@ -91,20 +90,6 @@ pub enum Route {
 
 fn unix_s() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-}
-
-pub fn redis_options(cfg: &crabkit_config::RedisConfig) -> crabkit_redis::Options {
-    crabkit_redis::Options {
-        address: cfg.address.clone(),
-        username: cfg.username.clone(),
-        password: cfg.password.clone(),
-        db: cfg.db,
-        cluster_addresses: cfg.cluster_addresses.clone(),
-        sentinel_master_name: cfg.sentinel_master_name.clone(),
-        sentinel_addresses: cfg.sentinel_addresses.clone(),
-        sentinel_username: String::new(),
-        sentinel_password: String::new(),
-    }
 }
 
 fn dead_after_s(st: &ShardState) -> i64 {
@@ -245,7 +230,8 @@ impl ShardState {
         };
         // once this node has been cut off longer than `node_dead_after`,
         // others may have taken its rooms over: stop growing the local copy
-        let cut_off = unix_s() - self.svc.last_heartbeat.load(std::sync::atomic::Ordering::Acquire) > dead_after_s(self);
+        let cut_off =
+            unix_s() - self.svc.last_heartbeat.load(std::sync::atomic::Ordering::Acquire) > dead_after_s(self);
         if local && cut_off {
             tracing::warn!("redis unavailable past node_dead_after, refusing local room {room}: {e}");
             Route::Unavailable
@@ -279,7 +265,7 @@ impl ShardState {
         if self.nodes.unreachable.borrow().get(&addr).is_some_and(|until| *until > now) {
             return Route::Peer(node);
         }
-        match compio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+        match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => {
                 self.nodes.unreachable.borrow_mut().remove(&addr);
                 Route::Remote(s)
@@ -376,7 +362,7 @@ impl ShardState {
         let Some(redis) = self.redis.clone() else { return };
         let me = self.svc.node_id.clone();
         let ks = self.svc.keyspace;
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             match ev {
                 crabkit_rtc::ServiceEvent::RoomUpsert(room) => {
                     // rooms created locally (e.g. single-node path) are ours
@@ -388,8 +374,7 @@ impl ShardState {
                 }
                 _ => {}
             }
-        })
-        .detach();
+        });
     }
 
     /// Cluster-wide room listing from the `rooms` hash.
@@ -496,7 +481,11 @@ fn stats_rate(history: &[&pb::NodeStats]) -> Option<pb::NodeStatsRate> {
         packets_in: per_sec(first.packets_in, last.packets_in, elapsed),
         packets_out: per_sec(first.packets_out, last.packets_out, elapsed),
         sys_packets_out: per_sec(u64::from(first.sys_packets_out), u64::from(last.sys_packets_out), elapsed),
-        sys_packets_dropped: per_sec(u64::from(first.sys_packets_dropped), u64::from(last.sys_packets_dropped), elapsed),
+        sys_packets_dropped: per_sec(
+            u64::from(first.sys_packets_dropped),
+            u64::from(last.sys_packets_dropped),
+            elapsed,
+        ),
         cpu_load: cpu / e,
         memory_load: load / e,
         memory_used: used / e,
@@ -584,7 +573,10 @@ pub async fn heartbeat(st: Rc<ShardState>, advertise: String) {
                 // other nodes saw no heartbeat for longer than `node_dead_after`
                 // and may have taken rooms over: give those up
                 if prev != 0 && unix_s() - prev > dead_after_s(&st) {
-                    tracing::warn!(gap_s = unix_s() - prev, "heartbeat resumed after a gap; reconciling room ownership");
+                    tracing::warn!(
+                        gap_s = unix_s() - prev,
+                        "heartbeat resumed after a gap; reconciling room ownership"
+                    );
                     reconcile_rooms(&st, &redis).await;
                 }
             }
@@ -596,7 +588,7 @@ pub async fn heartbeat(st: Rc<ShardState>, advertise: String) {
         {
             tracing::debug!("pruning dead nodes: {e}");
         }
-        compio::time::sleep(ns.stats_update_interval.max(HEARTBEAT_MIN)).await;
+        tokio::time::sleep(ns.stats_update_interval.max(HEARTBEAT_MIN)).await;
     }
 }
 
@@ -645,7 +637,7 @@ pub async fn unregister(st: &ShardState) {
 }
 
 /// Serialize a request head for forwarding (marked as forwarded).
-fn request_head(req: &Request, body_len: Option<usize>) -> Vec<u8> {
+async fn forward(req: &Request, stream: TcpStream, websocket: bool) -> Option<hyper::Response<hyper::body::Incoming>> {
     let method = match req.method {
         crabkit_http::Method::Get => "GET",
         crabkit_http::Method::Post => "POST",
@@ -654,107 +646,73 @@ fn request_head(req: &Request, body_len: Option<usize>) -> Vec<u8> {
         crabkit_http::Method::Head => "HEAD",
         crabkit_http::Method::Options => "OPTIONS",
         crabkit_http::Method::Patch => "PATCH",
-        crabkit_http::Method::Other => "GET",
+        crabkit_http::Method::Other => return None,
     };
-    let mut out = Vec::with_capacity(512);
-    out.extend_from_slice(method.as_bytes());
-    out.push(b' ');
-    out.extend_from_slice(req.path.as_bytes());
+    let mut path = req.path.clone();
     if !req.query.is_empty() {
-        out.push(b'?');
-        out.extend_from_slice(req.query.as_bytes());
+        path.push('?');
+        path.push_str(&req.query);
     }
-    out.extend_from_slice(b" HTTP/1.1\r\n");
-    for (k, v) in &req.headers {
-        if body_len.is_some() && (k == "content-length" || k == "transfer-encoding" || k == "connection") {
+    let mut request = hyper::Request::builder().method(method).uri(path);
+    for (name, value) in &req.headers {
+        if matches!(name.as_str(), FORWARDED | "content-length" | "transfer-encoding" | "connection" | "upgrade") {
             continue;
         }
-        if k.eq_ignore_ascii_case(FORWARDED) {
-            continue;
-        }
-        out.extend_from_slice(k.as_bytes());
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(v.as_bytes());
-        out.extend_from_slice(b"\r\n");
+        request = request.header(name, value);
     }
-    if let Some(n) = body_len {
-        out.extend_from_slice(format!("content-length: {n}\r\nconnection: close\r\n").as_bytes());
+    if websocket {
+        request = request.header("connection", "Upgrade").header("upgrade", "websocket");
+    } else {
+        request = request.header("connection", "close");
     }
-    out.extend_from_slice(FORWARDED.as_bytes());
-    out.extend_from_slice(b": ");
-    out.extend_from_slice(forward_token().as_bytes());
-    out.extend_from_slice(b"\r\n\r\n");
-    out
+    let request = request.header(FORWARDED, forward_token()).body(axum::body::Body::from(req.body.clone())).ok()?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.ok()?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    sender.send_request(request).await.ok()
 }
 
-/// Forward a WebSocket upgrade to the owner and splice both directions.
-pub async fn proxy_ws(client: TcpStream, leftover: Vec<u8>, req: &Request, upstream: TcpStream) {
+/// Pass the owner's rejection through before switching either side to frames.
+pub async fn proxy_ws(mut client: crabkit_http::Conn, req: &Request, upstream: TcpStream) {
     let _ = upstream.set_nodelay(true);
-    let mut head = request_head(req, None);
-    head.extend_from_slice(&leftover);
-    let mut up = &upstream;
-    if up.write_all(head).await.0.is_err() {
+    let Ok(Some(mut response)) = tokio::time::timeout(PROXY_TIMEOUT, forward(req, upstream, true)).await else {
+        client.respond(Response::text(503, "room node unavailable"));
+        return;
+    };
+    if response.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
+        let reply = tokio::time::timeout(PROXY_TIMEOUT, proxy_response(response))
+            .await
+            .unwrap_or_else(|_| Response::text(504, "room node timed out"));
+        client.respond(reply);
         return;
     }
-    let a = splice(client.clone(), upstream.clone());
-    let b = splice(upstream, client);
-    let _ = futures_util::future::join(a, b).await;
-}
-
-async fn splice(from: TcpStream, to: TcpStream) {
-    let mut buf = Vec::with_capacity(16 * 1024);
-    let (mut r, mut w) = (&from, &to);
-    loop {
-        buf.clear();
-        let BufResult(res, b) = r.append(buf).await;
-        buf = b;
-        match res {
-            Ok(n) if n > 0 => {}
-            _ => break,
-        }
-        let BufResult(res, b) = w.write_all(buf).await;
-        buf = b;
-        if res.is_err() {
-            break;
-        }
+    let Some(handshake) = crabkit_http::ws::handshake_response(req) else {
+        client.respond(Response::text(400, "bad websocket handshake"));
+        return;
+    };
+    let Ok(remote) = hyper::upgrade::on(&mut response).await else { return };
+    let Ok((mut local, buffered)) = client.upgrade(handshake).await else { return };
+    let mut remote = TokioIo::new(remote);
+    if remote.write_all(&buffered).await.is_ok() {
+        let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
     }
-    let _ = compio::io::AsyncWrite::shutdown(&mut w).await;
 }
 
-/// Forward one HTTP request (Twirp) to the owner and return its response.
 pub async fn proxy_http(req: &Request, stream: TcpStream) -> Response {
-    match compio::time::timeout(PROXY_TIMEOUT, proxy_http_inner(req, stream)).await {
-        Ok(r) => r,
-        Err(_) => Response::text(504, "room node timed out"),
-    }
+    tokio::time::timeout(PROXY_TIMEOUT, async {
+        match forward(req, stream, false).await {
+            Some(resp) => proxy_response(resp).await,
+            None => Response::text(503, "room node unavailable"),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Response::text(504, "room node timed out"))
 }
 
-async fn proxy_http_inner(req: &Request, stream: TcpStream) -> Response {
-    let fail = || Response::text(503, "room node unavailable");
-    let mut out = request_head(req, Some(req.body.len()));
-    out.extend_from_slice(&req.body);
-    let mut s = &stream;
-    if s.write_all(out).await.0.is_err() {
-        return fail();
-    }
-    // read until close (we sent `connection: close`)
-    let mut buf = Vec::with_capacity(8 * 1024);
-    loop {
-        buf.reserve(8 * 1024);
-        let BufResult(res, b) = s.append(buf).await;
-        buf = b;
-        match res {
-            Ok(n) if n > 0 => {}
-            _ => break,
-        }
-    }
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut parsed = httparse::Response::new(&mut headers);
-    let Ok(httparse::Status::Complete(head)) = parsed.parse(&buf) else { return fail() };
-    let mut resp = Response::new(parsed.code.unwrap_or(502));
-    // the end-to-end headers crabkit's handlers set (WHIP: Location, ETag,
-    // Link; CORS)
-    const KEEP: [&str; 9] = [
+async fn proxy_response(response: hyper::Response<hyper::body::Incoming>) -> Response {
+    let mut result = Response::new(response.status().as_u16());
+    for name in [
         "content-type",
         "location",
         "etag",
@@ -764,13 +722,17 @@ async fn proxy_http_inner(req: &Request, stream: TcpStream) -> Response {
         "access-control-allow-methods",
         "access-control-expose-headers",
         "access-control-max-age",
-    ];
-    for h in parsed.headers.iter() {
-        if let Some(name) = KEEP.iter().find(|k| h.name.eq_ignore_ascii_case(k)) {
-            resp = resp.header(name, String::from_utf8_lossy(h.value).into_owned());
+    ] {
+        for value in response.headers().get_all(name) {
+            if let Ok(value) = value.to_str() {
+                result = result.header(name, value);
+            }
         }
     }
-    resp.body(buf[head..].to_vec())
+    match axum::body::to_bytes(axum::body::Body::new(response.into_body()), 64 << 20).await {
+        Ok(body) => result.body(body.to_vec()),
+        Err(_) => Response::text(502, "invalid response from room node"),
+    }
 }
 
 #[cfg(test)]
@@ -779,7 +741,16 @@ mod placement_tests {
 
     fn node(id: &str, region: &str, clients: i32, cpu: f32, state: pb::NodeState, updated: i64) -> (String, pb::Node) {
         let stats = pb::NodeStats { num_clients: clients, cpu_load: cpu, updated_at: updated, ..Default::default() };
-        (id.to_owned(), pb::Node { id: id.into(), region: region.into(), state: state as i32, stats: Some(stats), ..Default::default() })
+        (
+            id.to_owned(),
+            pb::Node {
+                id: id.into(),
+                region: region.into(),
+                state: state as i32,
+                stats: Some(stats),
+                ..Default::default()
+            },
+        )
     }
 
     #[test]

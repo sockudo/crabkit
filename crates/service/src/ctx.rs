@@ -51,8 +51,7 @@ impl ServiceConfig {
 
 /// A `/rtc` request whose room lives on another shard: the socket moves there.
 pub struct Handoff {
-    pub stream: std::net::TcpStream,
-    pub leftover: Vec<u8>,
+    pub conn: crabkit_http::Conn,
     pub req: Request,
     pub verified: Verified,
     pub remote: std::net::SocketAddr,
@@ -176,7 +175,7 @@ impl ShardState {
                     if self.redis.is_some() {
                         // cluster: any node's workers (psrpc AgentInternal)
                         self.post(ShardId(0), move |st| {
-                            compio::runtime::spawn(crate::agents::cluster::launch(st.clone(), reqs, origin)).detach();
+                            tokio::task::spawn_local(crate::agents::cluster::launch(st.clone(), reqs, origin));
                         });
                         continue;
                     }
@@ -184,14 +183,14 @@ impl ShardState {
                         continue;
                     }
                     self.post(ShardId(0), move |st| {
-                        compio::runtime::spawn(crate::agents::launch(st.clone(), reqs, origin)).detach();
+                        tokio::task::spawn_local(crate::agents::launch(st.clone(), reqs, origin));
                     });
                 }
                 ServiceEvent::StartEgress(req) => crate::psrpc::launch_auto_egress(self, *req),
                 ServiceEvent::TerminateJobs(jobs) => {
                     if self.redis.is_some() {
                         self.post(ShardId(0), move |st| {
-                            compio::runtime::spawn(crate::agents::cluster::terminate(st.clone(), jobs)).detach();
+                            tokio::task::spawn_local(crate::agents::cluster::terminate(st.clone(), jobs));
                         });
                     } else {
                         self.post(ShardId(0), move |st| crate::agents::terminate(st, jobs));

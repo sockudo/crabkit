@@ -1,11 +1,12 @@
 [package]
 name = "crabkit-rt"
-description = "Thread-per-core runtime: pinned compio shards with crossfire mailboxes"
+description = "Thread-per-core runtime: pinned Tokio shards with crossfire mailboxes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-compio = { workspace = true, features = ["runtime"] }
+tokio.workspace = true
 crossfire.workspace = true
 tracing.workspace = true
+libc.workspace = true

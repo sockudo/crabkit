@@ -42,24 +42,6 @@ pub fn hash_slot(key: &[u8]) -> u16 {
     crc16(hashed) % SLOTS
 }
 
-/// `host:port`, bracketing IPv6 literals so the result parses as a socket
-/// address.
-pub(crate) fn join_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
-}
-
-/// Normalise a `host:port` taken from a `MOVED`/`ASK` reply (Redis prints
-/// IPv6 hosts unbracketed there).
-pub(crate) fn normalize_addr(addr: &str) -> String {
-    match addr.rsplit_once(':') {
-        Some((host, port)) if !host.starts_with('[') => match port.parse::<u16>() {
-            Ok(p) => join_host_port(host, p),
-            Err(_) => addr.to_owned(),
-        },
-        _ => addr.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,19 +73,10 @@ mod tests {
     }
 
     #[test]
-    fn matches_redis_protocol_keyslot() {
+    fn matches_redis_rs() {
+        use redis::cluster_routing::Slot;
         for k in [&b"foo"[..], b"a{b}c", b"{}x", b"{user1000}.x", b"livekit:rpc|x|y", b"\xff\x00{\x01}"] {
-            assert_eq!(hash_slot(k), redis_protocol::redis_keyslot(k), "{k:?}");
+            assert_eq!(Slot::new(hash_slot(k)), Some(Slot::for_key(k)), "{k:?}");
         }
-    }
-
-    #[test]
-    fn addresses() {
-        assert_eq!(join_host_port("10.0.0.1", 7000), "10.0.0.1:7000");
-        assert_eq!(join_host_port("::1", 7000), "[::1]:7000");
-        assert_eq!(normalize_addr("::1:7000"), "[::1]:7000");
-        assert_eq!(normalize_addr("127.0.0.1:7000"), "127.0.0.1:7000");
-        assert_eq!(normalize_addr("[::1]:7000"), "[::1]:7000");
-        assert_eq!(normalize_addr("host.example:7000"), "host.example:7000");
     }
 }

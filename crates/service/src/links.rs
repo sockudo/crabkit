@@ -11,19 +11,17 @@
 
 use std::cell::RefCell;
 use std::net::SocketAddr;
-use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use compio::BufResult;
-use compio::io::{AsyncReadExt, AsyncWriteExt};
-use compio::net::TcpStream;
 use crabkit_auth::AccessToken;
 use crabkit_http::{Conn, Request, Response};
 use crabkit_proto::Message;
 use crabkit_psrpc::{Code, Error};
 use crabkit_rtc::link::{Frame, LinkId};
 use rustc_hash::FxHashMap;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 use crate::ctx::{Handoff, ShardMsg, ShardState};
 
@@ -56,13 +54,12 @@ impl Registry {
 }
 
 /// Drive a link's connection on this shard.
-fn run(st: &Rc<ShardState>, link: LinkId, stream: TcpStream, buffered: Vec<u8>) {
+fn run(st: &Rc<ShardState>, link: LinkId, stream: TcpStream, buffered: Vec<u8>, admission: Option<Conn>) {
     let _ = stream.set_nodelay(true);
     let (tx, rx) = crossfire::mpsc::unbounded_async::<Vec<u8>>();
     st.links.writers.borrow_mut().insert(link, tx);
-    let wstream = stream.clone();
-    compio::runtime::spawn(async move {
-        let mut w = &wstream;
+    let (mut r, mut w) = stream.into_split();
+    tokio::task::spawn_local(async move {
         let mut batch = Vec::with_capacity(64 * 1024);
         while let Ok(first) = rx.recv().await {
             batch.clear();
@@ -73,19 +70,17 @@ fn run(st: &Rc<ShardState>, link: LinkId, stream: TcpStream, buffered: Vec<u8>) 
                     Err(_) => break,
                 }
             }
-            let BufResult(res, b) = w.write_all(batch).await;
-            batch = b;
+            let res = w.write_all(&batch).await;
             if res.is_err() {
                 break;
             }
         }
-        let _ = compio::io::AsyncWrite::shutdown(&mut w).await;
-    })
-    .detach();
+        let _ = w.shutdown().await;
+    });
     let st = st.clone();
-    compio::runtime::spawn(async move {
+    tokio::task::spawn_local(async move {
+        let _admission = admission;
         let mut buf = buffered;
-        let mut r = &stream;
         'read: loop {
             // every complete frame in the buffer
             let mut at = 0;
@@ -112,8 +107,7 @@ fn run(st: &Rc<ShardState>, link: LinkId, stream: TcpStream, buffered: Vec<u8>) 
             }
             buf.drain(..at);
             buf.reserve(64 * 1024);
-            let BufResult(res, b) = r.append(buf).await;
-            buf = b;
+            let res = r.read_buf(&mut buf).await;
             match res {
                 Ok(n) if n > 0 => {}
                 _ => break,
@@ -122,8 +116,7 @@ fn run(st: &Rc<ShardState>, link: LinkId, stream: TcpStream, buffered: Vec<u8>) 
         st.links.close(link);
         st.shard.engine.borrow_mut().on_link_closed(link, Instant::now());
         st.pump_events();
-    })
-    .detach();
+    });
 }
 
 // ------------------------------------------------------------------ source side
@@ -158,7 +151,7 @@ pub async fn open(st: Rc<ShardState>, addr: String, room: String, identity: Stri
         return Ok(()); // already forwarded there
     }
     let unavailable = |m: String| Error::new(Code::Unavailable, m);
-    let stream = match compio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+    let mut stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(unavailable(format!("destination node unreachable: {e}"))),
         Err(_) => return Err(unavailable("destination node unreachable: connect timed out".into())),
@@ -168,15 +161,13 @@ pub async fn open(st: Rc<ShardState>, addr: String, room: String, identity: Stri
         "GET {PATH}?room={} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {tok}\r\nconnection: Upgrade\r\nupgrade: {UPGRADE}\r\n\r\n",
         pct(&dest)
     );
-    let mut w = &stream;
-    if w.write_all(head.into_bytes()).await.0.is_err() {
+    if stream.write_all(head.as_bytes()).await.is_err() {
         return Err(unavailable("destination node closed the link".into()));
     }
     // the response head; whatever follows it is already link traffic
     let mut buf = Vec::with_capacity(4096);
     let end = loop {
-        let BufResult(res, b) = (&stream).append(buf).await;
-        buf = b;
+        let res = stream.read_buf(&mut buf).await;
         match res {
             Ok(n) if n > 0 => {}
             _ => return Err(unavailable("destination node closed the link".into())),
@@ -191,11 +182,14 @@ pub async fn open(st: Rc<ShardState>, addr: String, room: String, identity: Stri
     let status = std::str::from_utf8(&buf[..end]).unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_owned();
     if status != "101" {
         let body = String::from_utf8_lossy(&buf[end..]).into_owned();
-        return Err(Error::new(Code::FailedPrecondition, format!("destination node refused the link ({status}): {body}")));
+        return Err(Error::new(
+            Code::FailedPrecondition,
+            format!("destination node refused the link ({status}): {body}"),
+        ));
     }
     let leftover = buf.split_off(end);
     let link = st.shard.engine.borrow_mut().new_link_id();
-    run(&st, link, stream, leftover);
+    run(&st, link, stream, leftover, None);
     let res = st.shard.engine.borrow_mut().forward_participant_link(&room, &identity, &dest, link, Instant::now());
     st.pump_events();
     if let Err(e) = res {
@@ -209,44 +203,35 @@ pub async fn open(st: Rc<ShardState>, addr: String, room: String, identity: Stri
 // ------------------------------------------------------------------ destination side
 
 /// `GET /crabkit/link` (any shard): authenticate, then serve on the room's shard.
-pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: SocketAddr) {
+pub async fn handle(st: Rc<ShardState>, conn: Conn, req: Request, remote: SocketAddr) {
     let fail = |status: u16, msg: &str| Response::text(status, msg.to_owned());
     if !req.header("upgrade").is_some_and(|u| u.eq_ignore_ascii_case(UPGRADE)) {
-        let _ = conn.write_response(&fail(400, "expected a crabkit-link upgrade"), false).await;
+        conn.respond(fail(400, "expected a crabkit-link upgrade"));
         return;
     }
     let v = match crate::auth::authenticate(&st.svc, &req) {
         Ok(Some(v)) => v,
         Ok(None) => {
-            let _ = conn.write_response(&fail(401, "permissions denied"), false).await;
+            conn.respond(fail(401, "permissions denied"));
             return;
         }
         Err(r) => {
-            let _ = conn.write_response(&r, false).await;
+            conn.respond(r);
             return;
         }
     };
     let room = req.query_param("room").map(|r| r.into_owned()).unwrap_or_default();
     let g = v.grants.video();
     if room.is_empty() || !(g.room_admin && g.room == room) {
-        let _ = conn.write_response(&fail(401, "permissions denied"), false).await;
+        conn.respond(fail(401, "permissions denied"));
         return;
     }
     let target = st.shard_for(&room);
-    let (stream, leftover) = conn.into_parts();
     if target == st.id {
-        accept(st, stream, leftover, room).await;
+        accept(st, conn, room).await;
         return;
     }
-    let owned = match stream.as_fd().try_clone_to_owned() {
-        Ok(fd) => fd,
-        Err(e) => {
-            tracing::warn!("dup for link handoff: {e}");
-            return;
-        }
-    };
-    drop(stream);
-    let h = Handoff { stream: std::net::TcpStream::from(owned), leftover, req, verified: v, remote };
+    let h = Handoff { conn, req, verified: v, remote };
     if st.mesh.send(target, ShardMsg::Link(Box::new(h), room)).is_err() {
         tracing::warn!(%target, "shard unavailable for a forward link");
     }
@@ -254,35 +239,33 @@ pub async fn handle(st: Rc<ShardState>, mut conn: Conn, req: Request, remote: So
 
 /// A link handed to this (the destination room's) shard.
 pub async fn serve_handoff(st: Rc<ShardState>, h: Handoff, room: String) {
-    match TcpStream::from_std(h.stream) {
-        Ok(s) => accept(st, s, h.leftover, room).await,
-        Err(e) => tracing::warn!("adopt handed-off link: {e}"),
-    }
+    accept(st, h.conn, room).await;
 }
 
-async fn accept(st: Rc<ShardState>, stream: TcpStream, leftover: Vec<u8>, room: String) {
-    let head = format!("HTTP/1.1 101 Switching Protocols\r\nupgrade: {UPGRADE}\r\nconnection: Upgrade\r\n\r\n");
-    let mut w = &stream;
-    if w.write_all(head.into_bytes()).await.0.is_err() {
-        return;
-    }
+async fn accept(st: Rc<ShardState>, mut conn: Conn, room: String) {
+    let reply = Response::new(101).header("connection", "Upgrade").header("upgrade", UPGRADE);
+    let Ok((stream, leftover)) = conn.upgrade(reply).await else { return };
     let link = st.shard.engine.borrow_mut().new_link_id();
     st.shard.engine.borrow_mut().link_dest_open(link, &room);
     tracing::info!(%room, ?link, "forward link from another node");
-    run(&st, link, stream, leftover);
+    run(&st, link, stream, leftover, Some(conn));
 }
 
 /// Forward into `dest`, a room on crabkit node `node` (from any shard).
-pub async fn forward_to_node(st: &Rc<ShardState>, node: &str, room: String, identity: String, dest: String) -> Result<(), Error> {
-    let addr = st
-        .node_addr(node)
-        .await
-        .ok_or_else(|| Error::new(Code::FailedPrecondition, "destination room is on a node that is not a crabkit node"))?;
+pub async fn forward_to_node(
+    st: &Rc<ShardState>,
+    node: &str,
+    room: String,
+    identity: String,
+    dest: String,
+) -> Result<(), Error> {
+    let addr = st.node_addr(node).await.ok_or_else(|| {
+        Error::new(Code::FailedPrecondition, "destination room is on a node that is not a crabkit node")
+    })?;
     let (tx, rx) = crossfire::oneshot::oneshot::<Result<(), Error>>();
     st.post(st.shard_for(&room), move |sst| {
         let sst = sst.clone();
-        compio::runtime::spawn(async move { tx.send(open(sst, addr, room, identity, dest).await) }).detach();
+        tokio::task::spawn_local(async move { tx.send(open(sst, addr, room, identity, dest).await) });
     });
     rx.recv_async().await.map_err(|_| Error::new(Code::Unavailable, "shard unavailable"))?
 }
-

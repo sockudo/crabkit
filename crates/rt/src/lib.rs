@@ -1,10 +1,9 @@
 //! Thread-per-core runtime.
 //!
 //! The server runs `N` *shards*. Each shard is one OS thread, optionally pinned
-//! to a CPU, driving its own single-threaded compio (io_uring) runtime. Shards
-//! share nothing on the hot path: a room — with all its participants, tracks
-//! and WebRTC sessions — lives on exactly one shard, so media forwarding never
-//! takes a lock or crosses a cache line owned by another core.
+//! to a CPU, driving its own single-threaded Tokio runtime. Shards
+//! keep mutable WebRTC state local. A room has one owner and large rooms
+//! can distribute subscriber sessions across shards.
 //!
 //! The only cross-shard communication is through per-shard crossfire MPSC
 //! mailboxes ([`Mesh`]). Every shard has two lanes:
@@ -24,7 +23,6 @@
 //! shard keeps accepting rooms it can never serve, while an orchestrator
 //! restarts a dead process.
 
-use std::collections::HashSet;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::pin;
@@ -33,7 +31,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::thread::JoinHandle;
 
-pub use compio;
 pub use crossfire;
 
 use crossfire::mpsc::{Array, List};
@@ -252,8 +249,6 @@ pub struct RtConfig {
     pub threads: usize,
     /// Pin shard `i` to the i-th CPU in the process's affinity mask.
     pub pin: bool,
-    /// io_uring submission queue entries per shard.
-    pub ring_entries: u32,
     /// Media-lane capacity per shard, in messages.
     pub media_mailbox: usize,
     /// Abort the process when a shard thread ends (its main future returns,
@@ -264,7 +259,7 @@ pub struct RtConfig {
 
 impl Default for RtConfig {
     fn default() -> Self {
-        Self { threads: 0, pin: true, ring_entries: 4096, media_mailbox: DEFAULT_MEDIA_MAILBOX, abort_on_shard_exit: true }
+        Self { threads: 0, pin: true, media_mailbox: DEFAULT_MEDIA_MAILBOX, abort_on_shard_exit: true }
     }
 }
 
@@ -326,20 +321,16 @@ impl<M: Send + 'static> Runtime<M> {
             let mesh = mesh.clone();
             let main = main.clone();
             let cpu = (cfg.pin && !cpus.is_empty()).then(|| cpus[i % cpus.len()]);
-            let ring_entries = cfg.ring_entries;
             let abort = cfg.abort_on_shard_exit;
             let handle = std::thread::Builder::new()
                 .name(format!("crabkit-{i}"))
                 .spawn(move || {
                     let mut guard = ShardGuard { shard: i, armed: abort };
-                    let mut proactor = compio::driver::ProactorBuilder::new();
-                    proactor.capacity(ring_entries).coop_taskrun(true).single_issuer(true);
-                    let mut builder = compio::runtime::RuntimeBuilder::new();
-                    builder.with_proactor(proactor);
                     if let Some(cpu) = cpu {
-                        builder.thread_affinity(HashSet::from([cpu]));
+                        pin_thread(cpu);
                     }
-                    let rt = match builder.build() {
+                    let mut builder = tokio::runtime::Builder::new_current_thread();
+                    let rt = match builder.enable_all().build() {
                         Ok(rt) => rt,
                         Err(e) => {
                             tracing::error!(shard = i, "failed to build runtime: {e}");
@@ -347,7 +338,7 @@ impl<M: Send + 'static> Runtime<M> {
                         }
                     };
                     tracing::debug!(shard = i, ?cpu, "shard started");
-                    rt.block_on(main(ShardCtx { id, mesh, inbox }));
+                    tokio::task::LocalSet::new().block_on(&rt, main(ShardCtx { id, mesh, inbox }));
                     drop(rt);
                     guard.armed = false;
                 })?;
@@ -368,29 +359,30 @@ fn cpu_list() -> Vec<usize> {
     // SAFETY: plain libc calls on a zeroed, properly sized cpu_set_t.
     #[cfg(target_os = "linux")]
     unsafe {
-        let mut set: libc_cpu::cpu_set_t = std::mem::zeroed();
-        if libc_cpu::sched_getaffinity(0, size_of::<libc_cpu::cpu_set_t>(), &mut set) == 0 {
-            return (0..libc_cpu::CPU_SETSIZE as usize)
-                .filter(|&c| libc_cpu::cpu_isset(c, &set))
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &mut set) == 0 {
+            return (0..libc::CPU_SETSIZE as usize)
+                .filter(|&c| libc::CPU_ISSET(c, &set))
                 .collect();
         }
     }
     (0..std::thread::available_parallelism().map_or(1, |n| n.get())).collect()
 }
 
-#[cfg(target_os = "linux")]
-mod libc_cpu {
-    pub const CPU_SETSIZE: i32 = 1024;
-    #[repr(C)]
-    pub struct cpu_set_t {
-        bits: [u64; 16],
+fn pin_thread(cpu: usize) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: the affinity mask is initialized and the index is checked against its capacity.
+    unsafe {
+        if cpu < libc::CPU_SETSIZE as usize {
+            let mut mask: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut mask);
+            if libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &mask) != 0 {
+                tracing::warn!(cpu, error = %io::Error::last_os_error(), "CPU affinity unavailable");
+            }
+        }
     }
-    pub fn cpu_isset(cpu: usize, set: &cpu_set_t) -> bool {
-        set.bits[cpu / 64] & (1 << (cpu % 64)) != 0
-    }
-    unsafe extern "C" {
-        pub fn sched_getaffinity(pid: i32, size: usize, set: *mut cpu_set_t) -> i32;
-    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpu;
 }
 
 /// Stable shard assignment for a room name (FNV-1a; independent of process
@@ -410,7 +402,7 @@ mod tests {
 
     #[test]
     fn shards_receive_messages() {
-        let cfg = RtConfig { threads: 3, pin: false, ring_entries: 64, abort_on_shard_exit: false, ..Default::default() };
+        let cfg = RtConfig { threads: 3, pin: false, abort_on_shard_exit: false, ..Default::default() };
         let (done_tx, done_rx) = std::sync::mpsc::channel::<(u16, u32)>();
         let done_tx = std::sync::Mutex::new(done_tx);
         let done_tx = Arc::new(done_tx);
@@ -460,7 +452,7 @@ mod tests {
         }
         mesh.send(ShardId(0), 1).unwrap();
         mesh.send(ShardId(0), 2).unwrap();
-        let rt = compio::runtime::Runtime::new().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let got: Vec<u32> = rt.block_on(async {
             let mut v = Vec::new();
             for _ in 0..6 {
@@ -472,7 +464,7 @@ mod tests {
         // a media message wakes a waiting receiver
         let m2 = mesh.clone();
         let got = rt.block_on(async {
-            compio::runtime::spawn(async move { m2.try_send_media(ShardId(0), 7).unwrap() }).detach();
+            tokio::spawn(async move { m2.try_send_media(ShardId(0), 7).unwrap() });
             inbox.recv().await.unwrap()
         });
         assert_eq!(got, 7);

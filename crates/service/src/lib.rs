@@ -7,19 +7,19 @@ mod cluster;
 mod ctx;
 pub mod keyspace;
 mod limits;
-mod psrpc;
+mod links;
 mod metrics;
 mod moves;
-mod links;
 mod net;
 mod nodes;
+mod psrpc;
 mod relay;
 mod rtc;
 mod sip;
-mod whip;
 mod turn;
 mod twirp;
 mod twirp_io;
+mod whip;
 
 use std::collections::HashMap;
 use std::io;
@@ -42,6 +42,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A running server.
 pub struct Server {
     runtime: Runtime<ShardMsg>,
+    _control: tokio::runtime::Runtime,
     svc: Arc<ServiceConfig>,
 }
 
@@ -71,7 +72,10 @@ impl Server {
         let nofile = limits::raise_nofile();
         let conn_limit = limits::per_shard_limit(config.crabkit.max_connections_per_shard, nofile, shards);
         if nofile < 65_536 {
-            tracing::warn!(nofile, "file descriptor limit is low for a media server; raise it (ulimit -n / LimitNOFILE)");
+            tracing::warn!(
+                nofile,
+                "file descriptor limit is low for a media server; raise it (ulimit -n / LimitNOFILE)"
+            );
         }
         let media = net::media_plan(&config, shards)?;
         tracing::info!(
@@ -122,21 +126,23 @@ impl Server {
         let load: Arc<[std::sync::atomic::AtomicUsize]> =
             (0..shards).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
         let queue = Arc::new(Mutex::new(Some(queue)));
-        let per_shard = Arc::new(Mutex::new(
-            listeners.into_iter().zip(media).map(Some).collect::<Vec<_>>(),
-        ));
+        let per_shard = Arc::new(Mutex::new(listeners.into_iter().zip(media).map(Some).collect::<Vec<_>>()));
+        let control = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(shards.clamp(2, 4))
+            .thread_name("crabkit-control")
+            .enable_all()
+            .build()?;
+        let handle = control.handle().clone();
         let runtime = Runtime::start(&rt_cfg, move |ctx: ShardCtx<ShardMsg>| {
+            let control = handle.clone();
             let svc = svc.clone();
             let notifier = notifier.clone();
             let load = load.clone();
             let (listeners, media) = per_shard.lock().unwrap()[ctx.id.index()].take().expect("shard resources");
-            let webhook = if ctx.id.index() == 0 {
-                queue.lock().unwrap().take().map(|q| (q, webhook_cfg.clone()))
-            } else {
-                None
-            };
+            let webhook =
+                if ctx.id.index() == 0 { queue.lock().unwrap().take().map(|q| (q, webhook_cfg.clone())) } else { None };
             async move {
-                if let Err(e) = shard_main(ctx, load, svc, notifier, listeners, media, webhook).await {
+                if let Err(e) = shard_main(ctx, control, load, svc, notifier, listeners, media, webhook).await {
                     // a node with a dead shard silently loses every room
                     // hashed to it: exit so the supervisor restarts us
                     tracing::error!("shard failed, exiting: {e}");
@@ -144,7 +150,7 @@ impl Server {
                 }
             }
         })?;
-        Ok(Self { runtime, svc: svc_handle })
+        Ok(Self { runtime, _control: control, svc: svc_handle })
     }
 
     pub fn join(self) {
@@ -196,17 +202,20 @@ impl Server {
         let done_tx = Arc::new(Mutex::new(Some(done_tx)));
         let closed: usize = self
             .on_shards(move |st| {
-                let n = st.shard.engine.borrow_mut().close_all(crabkit_proto::DisconnectReason::ServerShutdown, Instant::now());
+                let n = st
+                    .shard
+                    .engine
+                    .borrow_mut()
+                    .close_all(crabkit_proto::DisconnectReason::ServerShutdown, Instant::now());
                 st.pump_events();
                 if st.id.index() == 0
                     && let Some(tx) = done_tx.lock().ok().and_then(|mut t| t.take())
                 {
                     let st = st.clone();
-                    compio::runtime::spawn(async move {
+                    tokio::task::spawn_local(async move {
                         cluster::unregister(&st).await;
                         tx.send(());
-                    })
-                    .detach();
+                    });
                 }
                 n
             })
@@ -227,6 +236,7 @@ impl Server {
 #[allow(clippy::too_many_arguments)]
 async fn shard_main(
     ctx: ShardCtx<ShardMsg>,
+    control: tokio::runtime::Handle,
     load: Arc<[std::sync::atomic::AtomicUsize]>,
     svc: Arc<ServiceConfig>,
     notifier: crabkit_webhook::Notifier,
@@ -296,7 +306,7 @@ async fn shard_main(
     }
     shard.spawn(recv)?;
     let redis = if cfg.redis.is_configured() {
-        match crabkit_redis::Client::connect(cluster::redis_options(&cfg.redis)).await {
+        match control.spawn(crabkit_redis::Client::connect(cfg.redis.clone())).await.map_err(io::Error::other)? {
             Ok(c) => Some(c),
             // running as a lone node next to a cluster splits rooms between
             // the two: refuse to start instead
@@ -333,7 +343,7 @@ async fn shard_main(
         st.shard.engine.borrow_mut().set_link_sender(Box::new(move |link, frame| reg.send(link, frame)));
     }
     if ctx.id.index() == 0 {
-        compio::runtime::spawn(limits::sample_load(st.clone())).detach();
+        tokio::task::spawn_local(limits::sample_load(st.clone()));
     }
     if ctx.id.index() == 0 && st.redis.is_some() {
         // reachable intra-cluster address: a specific bind address if the
@@ -354,60 +364,54 @@ async fn shard_main(
             cfg.crabkit.advertise_address.clone()
         };
         tracing::info!(node = %svc.node_id, %advertise, "joined cluster");
-        compio::runtime::spawn(cluster::heartbeat(st.clone(), advertise)).detach();
+        tokio::task::spawn_local(cluster::heartbeat(st.clone(), advertise));
         let st = st.clone();
-        compio::runtime::spawn(async move { psrpc::start(&st).await }).detach();
+        tokio::task::spawn_local(async move { psrpc::start(&st).await });
     }
 
     if let Some((queue, Some(wcfg))) = webhook {
-        compio::runtime::spawn(crabkit_webhook::run_worker(wcfg, queue)).detach();
+        control.spawn(crabkit_webhook::run_worker(wcfg, queue));
     } else if let Some((queue, None)) = webhook {
         // nobody listens: drain so senders never accumulate
-        compio::runtime::spawn(crabkit_webhook::run_worker(
+        control.spawn(crabkit_webhook::run_worker(
             crabkit_webhook::WebhookConfig { urls: vec![], api_key: String::new(), api_secret: String::new() },
             queue,
-        ))
-        .detach();
+        ));
     }
 
     // periodic event pump (room closes from housekeeping produce webhooks)
     {
         let st = st.clone();
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             loop {
-                compio::time::sleep(std::time::Duration::from_millis(250)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                 st.pump_events();
             }
-        })
-        .detach();
+        });
     }
 
     // cross-shard inbox
     {
         let st = st.clone();
         let inbox = ctx.inbox;
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             while let Ok(msg) = inbox.recv().await {
                 match msg {
                     ShardMsg::Signal(h) => {
-                        compio::runtime::spawn(rtc::serve_handoff(st.clone(), *h)).detach();
+                        tokio::task::spawn_local(rtc::serve_handoff(st.clone(), *h));
                     }
                     ShardMsg::SignalRelay(h, node) => {
                         let h = *h;
                         let st = st.clone();
-                        compio::runtime::spawn(async move {
-                            match compio::net::TcpStream::from_std(h.stream) {
-                                Ok(s) => relay::relay_ws(st, s, h.leftover, h.req, h.verified, h.remote, node).await,
-                                Err(e) => tracing::warn!("adopt handed-off socket: {e}"),
-                            }
-                        })
-                        .detach();
+                        tokio::task::spawn_local(async move {
+                            relay::relay_ws(st, h.conn, h.req, h.verified, h.remote, node).await;
+                        });
                     }
                     ShardMsg::Link(h, room) => {
-                        compio::runtime::spawn(links::serve_handoff(st.clone(), *h, room)).detach();
+                        tokio::task::spawn_local(links::serve_handoff(st.clone(), *h, room));
                     }
                     ShardMsg::Agent(h) => {
-                        compio::runtime::spawn(agents::serve_handoff(st.clone(), *h)).detach();
+                        tokio::task::spawn_local(agents::serve_handoff(st.clone(), *h));
                     }
                     ShardMsg::Exec(f) => f(&st),
                     ShardMsg::Relay(msgs) => {
@@ -416,57 +420,58 @@ async fn shard_main(
                     }
                 }
             }
-        })
-        .detach();
+        });
     }
 
     for (l, adv) in ice_tcp_listeners {
-        let listener = compio::net::TcpListener::from_std(l)?;
+        let listener = tokio::net::TcpListener::from_std(l)?;
         let st = st.clone();
-        compio::runtime::spawn(async move {
+        tokio::task::spawn_local(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, remote)) => {
                         let Some(guard) = st.limiter.admit(remote.ip()) else { continue };
                         let _ = stream.set_nodelay(true);
                         let st = st.clone();
-                        compio::runtime::spawn(async move {
+                        tokio::task::spawn_local(async move {
                             net::serve_ice_tcp(st, stream, remote, adv).await;
                             drop(guard);
-                        })
-                        .detach();
+                        });
                     }
                     Err(e) => {
                         tracing::warn!("ice-tcp accept: {e}");
-                        compio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
             }
-        })
-        .detach();
+        });
     }
 
     // accept loops (SO_REUSEPORT: the kernel spreads connections over shards)
     let mut accepts = Vec::new();
     for l in listeners {
-        let listener = compio::net::TcpListener::from_std(l)?;
+        let listener = tokio::net::TcpListener::from_std(l)?;
         let st = st.clone();
-        accepts.push(compio::runtime::spawn(async move {
+        let metrics = cfg.prometheus_port != 0 && listener.local_addr()?.port() == cfg.prometheus_port;
+        let routes = net::routes(&st, metrics);
+        let (idle, within) = (cfg.crabkit.http_idle_timeout, cfg.crabkit.http_request_timeout);
+        let control = control.clone();
+        accepts.push(tokio::task::spawn_local(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, remote)) => {
                         let Some(guard) = st.limiter.admit(remote.ip()) else { continue };
                         let _ = stream.set_nodelay(true);
-                        let st = st.clone();
-                        compio::runtime::spawn(async move {
-                            net::serve_http(st, stream, remote).await;
+                        let Ok(stream) = stream.into_std() else { continue };
+                        let serving = control.spawn(net::serve_http(routes.clone(), stream, remote, idle, within));
+                        tokio::task::spawn_local(async move {
+                            let _ = serving.await;
                             drop(guard);
-                        })
-                        .detach();
+                        });
                     }
                     Err(e) => {
                         tracing::warn!("accept: {e}");
-                        compio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
             }
