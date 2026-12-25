@@ -44,20 +44,9 @@ read `/etc/crabkit/livekit.yaml` by default.
 
 Tags: the version (`0.1.0`), the minor line (`0.1`) and `latest`.
 
-```sh
-curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/main/deploy/seccomp-io-uring.json
-docker run -d --name crabkit --network host \
-  --ulimit nofile=1048576 \
-  --security-opt seccomp=seccomp-io-uring.json \
-  -v $PWD/livekit.yaml:/etc/crabkit/livekit.yaml:ro \
-  sockudo/crabkit:0.1.0
-```
-
-:::note[Version 0.1.0 only]
-Docker's and containerd's default seccomp profiles block `io_uring_setup`,
-`io_uring_enter` and `io_uring_register`. `deploy/seccomp-io-uring.json` is the
-default profile plus those three calls.
-:::
+For the [0.1.0 image](/docs/releases/#010), use the deployment profile
+from that release. For Tokio and mutual TLS, build the image from source
+as shown below.
 
 Use host networking (or publish the full per-core port ranges) so media reaches
 each core's UDP port directly. See [Networking and TURN](/docs/networking/).
@@ -98,7 +87,8 @@ non-root):
 
 ```sh
 git clone https://github.com/sockudo/crabkit && cd crabkit
-docker build -t crabkit .
+docker build -t crabkit:local .
+docker run --rm --network host crabkit:local --dev
 ```
 
 `deploy/Dockerfile.release` is what the published images use: it packages the
@@ -109,6 +99,12 @@ release binaries instead of compiling.
 `deploy/kubernetes/crabkit.yaml` is a DaemonSet on the host network, with probes,
 a drain-aware rollout and a PodDisruptionBudget. Use whole cores and the `static`
 CPU manager policy, and set `crabkit.threads` to the cores you give the pod.
+
+The manifest on `main` uses `RuntimeDefault`. Push your Tokio image to a
+registry accessible to the nodes and replace `registry.example.com/crabkit:tokio`
+with its image reference. Pin the digest for production. If you are updating
+an existing DaemonSet, remove the old `localhostProfile` field when you
+switch the image and seccomp type.
 
 ## systemd
 
@@ -126,7 +122,7 @@ calls before the process exits.
 
 ## From source
 
-You need stable Rust with edition 2024 support (1.85+), plus `cmake` and `clang`
+You need the current stable Rust toolchain, plus `cmake` and `clang`
 for the TLS and allocator dependencies.
 
 ```sh

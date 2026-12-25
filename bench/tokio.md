@@ -18,8 +18,8 @@ measurements](tokio.csv) include sample counts, loss and elapsed time.
 | 20 | Tokio | 1.32 | 3.08 | 2.99–3.59 | 1.00 | 82.1 |
 | 100 | Compio | 1.91 | 5.70 | 5.30–6.09 | 2.62 | 142.5 |
 | 100 | Tokio | 1.84 | 5.25 | 4.49–5.57 | 2.48 | 145.1 |
-| 250 | Compio | 3.67 | 6.91 | 6.55–7.20 | 5.46 | 269.4 |
-| 250 | Tokio | 3.71 | 6.91 | 6.61–7.56 | 5.33 | 272.1 |
+| 250 | Compio | 3.67 | 6.91 | 6.55–7.20 | 5.46 | 269.45 |
+| 250 | Tokio | 3.71 | 6.91 | 6.61–7.56 | 5.33 | 272.15 |
 
 Each runtime delivered all 4,262,400 expected packets. At 250 subscribers
 the median p99 rounded to 6.91 ms for both builds. Tokio used 0.13 fewer
@@ -62,15 +62,18 @@ the target hardware before setting a production capacity limit.
 
 On Linux, use a host with at least eight available CPUs and install the
 build prerequisites, Go, Bash, bc, curl, taskset and GNU coreutils.
-The Compio binary requires permission to use io_uring. Start in the PR
-checkout with the benchmark ports free.
+The Compio binary requires permission to use io_uring. Start at the repository root
+with the benchmark ports free. The instructions use the current probe
+and build both servers from the measured revisions.
 
 ```bash
 git worktree add --detach ../crabkit-compio b75b7f75fc0e9545e86650e63beb3f358ce9f959
 (cd ../crabkit-compio && cargo build --locked --release -p crabkit-server)
-cargo build --locked --release -p crabkit-server
+git worktree add --detach ../crabkit-tokio 6c189bf5115d67fccb2f9265889febb452c6da48
+(cd ../crabkit-tokio && cargo build --locked --release -p crabkit-server)
+mkdir -p target/release bench/bin
 cp ../crabkit-compio/target/release/crabkit target/release/crabkit-compio
-cp target/release/crabkit target/release/crabkit-tokio
+cp ../crabkit-tokio/target/release/crabkit target/release/crabkit-tokio
 (cd bench && go build -o bin/latency ./cmd/latency && go build -o bin/jointime ./cmd/jointime)
 export SERVER_CPUS=0-2 CLIENT_CPUS=3-7
 bench/compare.sh

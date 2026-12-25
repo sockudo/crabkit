@@ -46,17 +46,33 @@ Crabkit uses redis-rs on the control runtime.
 - **RESP3** for standalone commands with RESP2 fallback. Classic standalone
   subscriptions use RESP2. Cluster subscriptions use RESP3.
 
+Choose one endpoint configuration. For example, use a standalone server.
+
 ```yaml
 redis:
   address: redis:6379
-  # or
+```
+
+For Redis Cluster, replace `address` with `cluster_addresses`.
+
+```yaml
+redis:
   cluster_addresses: [redis-0:6379, redis-1:6379, redis-2:6379]
-  # or
+```
+
+For Sentinel, supply the primary name and discovery addresses.
+
+```yaml
+redis:
   sentinel_master_name: mymaster
   sentinel_addresses: [sentinel-0:26379, sentinel-1:26379]
 ```
 
 ### Redis and Valkey TLS
+
+Use a build from `main` for mutual TLS (mTLS). Version 0.1.0 predates this
+feature. Set `redis.tls.enabled` explicitly. Certificate paths alone do
+not enable TLS.
 
 Plaintext remains the default. To require a verified connection and present
 a client certificate, set the following fields in the server configuration.

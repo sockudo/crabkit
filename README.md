@@ -116,8 +116,8 @@ docker build -t crabkit:local .
 docker run --rm --network host crabkit:local --dev
 ```
 
-The published 0.1.0 image uses io_uring and still needs its
-[release profile](deploy/seccomp-io-uring.json).
+For the published 0.1.0 image, follow the
+[versioned deployment instructions](https://github.com/sockudo/crabkit/tree/v0.1.0/deploy).
 
 [Releases](https://github.com/sockudo/crabkit/releases) also have the executables
 for `x86_64` and `aarch64`, linked against glibc 2.28+ or fully static (musl), with
@@ -174,6 +174,10 @@ UDP Ports
 ```
 
 ### Redis and Valkey TLS
+
+Use a build from `main` for mutual TLS (mTLS). Version 0.1.0 predates this
+feature. Set `redis.tls.enabled` explicitly. Certificate paths alone do
+not enable TLS.
 
 Plaintext remains the default. To require a verified connection and present
 a client certificate, set the following fields in the server configuration.
@@ -550,6 +554,7 @@ LiveKit's worker images with podman and need Redis on 6379):
 
 ```sh
 e2e/run.sh                                  # RoomService, webhooks, RPC, permissions, connection quality, WHIP, move/forward
+e2e/run-valkey-mtls.sh                      # OpenSSL and a TLS-enabled valkey-server on PATH
 e2e/run-cluster.sh [direct|psrpc|fallback]  # two crabkit nodes over Redis
 e2e/run-mixed.sh                            # a crabkit node and a livekit-server node in one cluster
 e2e/run-shutdown.sh                         # graceful drain / SERVER_SHUTDOWN

@@ -1,13 +1,36 @@
 ---
 title: Benchmarks
-description: Fan-out latency, CPU and memory against livekit-server, with the method and how to reproduce.
+description: Paired results for Tokio and Compio, plus the 0.1.0 comparison with livekit-server.
 ---
 
-These benchmarks compare crabkit 0.1.0 with livekit-server on the same machine,
-the same cores and the same client load. The scripts are in the repository's
-`bench/` folder, so you can run them on your own hardware.
+## Tokio and Compio
 
-## Results
+The runtime comparison used six paired runs on one Linux arm64 VM. The
+server shared three virtual CPUs between media and control work. Clients
+ran on five other CPUs over loopback. Each pair used the same room and
+owner shard. We reversed the order for the second half of the runs.
+
+| Metric | Compio | Tokio |
+| --- | ---: | ---: |
+| Media latency p50, 250 subscribers | 3.67 ms | 3.71 ms |
+| Media latency p99, 250 subscribers | 6.91 ms | 6.91 ms |
+| Server CPU time, 250 subscribers | 5.46 s | 5.33 s |
+| Peak memory, 250 subscribers | 269.45 MiB | 272.15 MiB |
+| Sequential join p50 | 11.87 ms | 12.40 ms |
+
+Each value is the median of six runs. Both servers delivered all expected
+packets across the 20, 100 and 250 subscriber tests. In a separate test of
+100 sequential joins per run, the Go SDK took longer to connect on Tokio
+in all six pairs. Redis and webhooks were disabled.
+
+See the [method and reproduction steps](https://github.com/sockudo/crabkit/blob/main/bench/tokio.md)
+and the raw [media](https://github.com/sockudo/crabkit/blob/main/bench/tokio.csv)
+and [join](https://github.com/sockudo/crabkit/blob/main/bench/joins.csv) results.
+
+## Version 0.1.0 and livekit-server
+
+This earlier comparison used different hardware and a different probe.
+Compare the two servers within each experiment only.
 
 One publisher sends VP8-framed RTP at 240 packets/s × 1200 bytes to N subscribers
 in a single room.
@@ -51,7 +74,12 @@ snmalloc used about 9% more CPU. mimalloc is the default; switch with
 
 ## Reproduce
 
+Start in a clone of the repository. Use a separate worktree for the
+release so the server and client probe match the original experiment.
+
 ```sh
+git worktree add --detach ../crabkit-v0.1.0 v0.1.0
+cd ../crabkit-v0.1.0
 cargo build --release -p crabkit-server
 cp target/release/crabkit target/release/crabkit-mimalloc
 cd bench && go build -o bin/latency ./cmd/latency

@@ -3,6 +3,21 @@ title: Release notes
 description: What's in each crabkit release.
 ---
 
+## Unreleased
+
+These changes are available in [source builds](/docs/installation/#from-source).
+The v0.1.0 download and container image still use Compio.
+
+- Each media shard runs on a dedicated Tokio thread. A separate worker pool
+  handles Axum HTTP requests, Redis and webhooks. See [Architecture](/docs/architecture/).
+- Tokio containers use the default seccomp profile. The [Kubernetes
+  manifest](/docs/installation/#kubernetes) uses `RuntimeDefault`.
+- The server and `list-nodes` support [Redis and Valkey mutual TLS](/docs/clustering/#redis-and-valkey-tls).
+  A node exits if it cannot establish a configured Redis connection at startup.
+
+See the [paired runtime benchmarks](/docs/benchmarks/#tokio-and-compio) for
+media latency, join time and resource use.
+
 ## 0.1.0
 
 The first public release of crabkit: a LiveKit-compatible WebRTC SFU, rewritten
@@ -10,6 +25,14 @@ in Rust.
 
 Download it from the [GitHub release](https://github.com/sockudo/crabkit/releases/tag/v0.1.0); the full list of changes is in the
 [changelog](https://github.com/sockudo/crabkit/blob/main/CHANGELOG.md).
+
+For the 0.1.0 container, use the [seccomp profile shipped with v0.1.0](https://github.com/sockudo/crabkit/blob/v0.1.0/deploy/seccomp-io-uring.json).
+The following command is specific to that image.
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/sockudo/crabkit/v0.1.0/deploy/seccomp-io-uring.json
+docker run --rm --network host --security-opt seccomp=seccomp-io-uring.json sockudo/crabkit:0.1.0 --dev
+```
 
 ### Highlights
 

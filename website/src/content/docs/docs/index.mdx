@@ -21,6 +21,9 @@ under `crabkit:`, behaviour and internals may still change. Try it in staging
 before you put it in front of users.
 :::
 
+The runtime and Redis guides describe the development branch. For differences
+between source builds and the v0.1.0 release, see the [release notes](/docs/releases/).
+
 ## Why it exists
 
 livekit-server is a solid Go server. crabkit asks what the same protocol looks
@@ -43,7 +46,7 @@ on the media path.
 
 <CardGrid>
   <LinkCard title="Quick start" description="Run a dev server and connect a client in a few minutes." href="/docs/quick-start/" />
-  <LinkCard title="Migrating from livekit-server" description="What stays the same, and the one thing that changes: ports." href="/docs/migrating/" />
+  <LinkCard title="Migrating from livekit-server" description="Check media ports and Redis settings before switching nodes." href="/docs/migrating/" />
   <LinkCard title="What the rewrite changes" description="Runtime, I/O, fan-out and Redis, compared with livekit-server." href="/docs/rewrite/" />
   <LinkCard title="Running in production" description="Host tuning, health checks, draining and failure behaviour." href="/docs/production/" />
 </CardGrid>
