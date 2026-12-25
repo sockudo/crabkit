@@ -39,6 +39,16 @@ pub use ctx::{ServiceConfig, ShardMsg, ShardState};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// fastrand's default seed combines time and a process-local thread ID.
+// Two nodes starting on the same clock tick can otherwise register the
+// same node ID and generate matching participant or RPC identifiers.
+fn seed_identifiers() -> io::Result<()> {
+    let mut bytes = [0; 8];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_| io::Error::other("cannot seed server identifiers"))?;
+    fastrand::seed(u64::from_ne_bytes(bytes));
+    Ok(())
+}
+
 /// A running server.
 pub struct Server {
     runtime: Runtime<ShardMsg>,
@@ -95,6 +105,7 @@ impl Server {
                 net::ensure_free(*a, false)?;
             }
         }
+        seed_identifiers()?;
         let svc = Arc::new(ServiceConfig {
             keys,
             secrets,
@@ -244,6 +255,7 @@ async fn shard_main(
     media: Vec<(SocketAddr, SocketAddr)>,
     webhook: Option<(crabkit_webhook::Queue, Option<crabkit_webhook::WebhookConfig>)>,
 ) -> io::Result<()> {
+    seed_identifiers()?;
     let cfg = &svc.config;
     let limiter = limits::ConnLimiter::new(svc.conn_limit, cfg.crabkit.max_connections_per_ip);
     if let Some(turn) = svc.turn.clone() {

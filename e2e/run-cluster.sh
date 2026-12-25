@@ -44,11 +44,17 @@ for p in 7880 7890; do for _ in $(seq 1 50); do curl -s localhost:$p/ >/dev/null
 sleep 2.5   # first heartbeats
 run='TestClusterTwoNodes|TestMixedCluster'
 node() { sed 's/\x1b\[[0-9;]*m//g' "$1" | grep -o 'node=ND_[A-Za-z0-9]*' | head -1 | cut -d= -f2; }
+node_a=$(node "$here/node-a.log")
+node_b=$(node "$here/node-b.log")
+if [[ -z "$node_a" || -z "$node_b" || "$node_a" == "$node_b" ]]; then
+  echo "Expected distinct cluster node IDs, got '$node_a' and '$node_b'" >&2
+  exit 1
+fi
 unreachable=""; [ "$mode" = fallback ] && unreachable=crabkit-a
 tests() {
   (cd "$here" && MIXED_UNREACHABLE="$unreachable" CLUSTER_URLS="ws://localhost:7880,ws://localhost:7890" \
-    MIXED_A="crabkit-a,ws://127.0.0.1:7880,$(node "$here/node-a.log")" \
-    MIXED_B="crabkit-b,ws://127.0.0.1:7890,$(node "$here/node-b.log")" \
+    MIXED_A="crabkit-a,ws://127.0.0.1:7880,$node_a" \
+    MIXED_B="crabkit-b,ws://127.0.0.1:7890,$node_b" \
     go test -count=1 -run "$run" -v ./... "$@")
 }
 tests "$@"
